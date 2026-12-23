@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /**
- * grepos CLI — Zero-dependency asynchronous .mailbox/ workflow & Antigravity hooks toolkit.
+ * grepos CLI — Zero-dependency asynchronous .mailbox/ workflow, Antigravity hooks,
+ * Sidecar auto-wakeup daemon, and Sourcetree bookmark sync toolkit.
  */
 
 import fs from "node:fs";
@@ -9,6 +10,9 @@ import { fileURLToPath } from "node:url";
 import { initWorkspace, installHooks } from "../src/templates.mjs";
 import { formatStatusTable, scanStatus } from "../src/status.mjs";
 import { runHookCli } from "../src/hooks-runner.mjs";
+import { scanAndDispatchOnce, startMailboxWatcher } from "../src/watcher.mjs";
+import { installSidecar } from "../src/sidecar.mjs";
+import { syncSourcetreeBookmarks } from "../src/sourcetree.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -24,28 +28,43 @@ function readVersion() {
 
 function printHelp() {
   const version = readVersion();
-  process.stdout.write(`grepos v${version} — Zero-server .mailbox/ workflow & Antigravity hooks CLI
+  process.stdout.write(`grepos v${version} — Zero-server .mailbox/ workflow, Antigravity hooks & Sidecar CLI
 
 Usage:
   grepos init [--badge <BADGE>] [--dir <path>] [--mode vendored|global|linked]
-  grepos install-hooks [--badge <BADGE>] [--dir <path>] [--mode vendored|global|linked]
+  grepos install-hooks [--badge <BADGE>] [--dir <path>] [--mode vendored|global|linked] [--architect]
   grepos status [--root <grepos_root>] [--dir <path>] [--json]
+  grepos watch --root <grepos_root> [--once] [--debounce <ms>] [--interval <ms>]
+  grepos install-sidecar --root <grepos_root> [--id <sidecar_id>] [--config-dir <path>]
+  grepos sourcetree --root <grepos_root> [--bookmarks <path>] [--folder <name>] [--max-depth <n>]
   grepos hook <session-start|pre-tool-use|post-tool-use|stop> [--badge <BADGE>] [--dir <path>]
 
 Commands:
-  init            Idempotently initialize .mailbox/archive/, .gitignore, <2KB AGENTS.md, and .agents/hooks.json.
-  install-hooks   Install or update .agents/hooks.json without modifying AGENTS.md.
-  status          Summarize pending .task.md and .reply.md files for one workspace or all repos under --root.
-  hook            Execute an Antigravity lifecycle hook handler (reads JSON payload from stdin).
+  init             Idempotently create .mailbox/archive/, .mailbox/ARCHITECT.md, .gitignore, <2KB AGENTS.md, and .agents/hooks.json.
+  install-hooks    Install or update .agents/hooks.json (and missing .mailbox/ARCHITECT.md) without modifying AGENTS.md.
+  status           Summarize pending .task.md and .reply.md files for one workspace or all repos under --root.
+  watch            Watch <root>/*/.mailbox/*.task.md and automatically wake matching Antigravity conversations.
+  install-sidecar  Install and enable the official Antigravity Sidecar (\`grepos-mailbox\`) with config.json backup.
+  sourcetree       Scan Git repos under --root (depth <= 3) and merge them into Sourcetree bookmarks.xml with backup.
+  hook             Execute an Antigravity lifecycle hook handler (reads JSON payload from stdin).
 
 Options:
-  --badge <NAME>  Workspace label used in notifications and clipboard commands (defaults to folder name).
-  --dir <PATH>    Target workspace directory (defaults to current working directory).
-  --root <PATH>   Parent directory containing multiple workspaces for \`grepos status\`.
-  --mode <MODE>   Hook invocation mode: vendored (default), global, or linked.
-  --json          Output machine-readable JSON for \`grepos status\`.
-  -v, --version   Show CLI version.
-  -h, --help      Show this help message.
+  --badge <NAME>      Workspace label for notifications and clipboard commands (defaults to folder name).
+  --dir <PATH>        Target workspace directory (defaults to current working directory).
+  --root <PATH>       Parent directory containing multiple workspaces.
+  --mode <MODE>       Hook invocation mode: vendored (default), global, or linked.
+  --architect         Ensure .mailbox/ARCHITECT.md exists during \`install-hooks\` even if .mailbox/ is new.
+  --once              Run a single scan-and-dispatch pass for \`grepos watch\` and exit.
+  --debounce <MS>     Debounce delay in ms for \`grepos watch\` (default: 350).
+  --interval <MS>     Periodic sweep interval in ms for \`grepos watch\` (default: 5000; 0 disables).
+  --id <ID>           Sidecar ID for \`install-sidecar\` (default: grepos-mailbox).
+  --config-dir <PATH> Override Antigravity config directory (default: ~/.gemini/config).
+  --bookmarks <PATH>  Override Sourcetree bookmarks.xml path.
+  --folder <NAME>     Top-level Sourcetree folder name (default: grepos).
+  --max-depth <N>     Maximum repo discovery depth for \`sourcetree\` (default: 3).
+  --json              Output machine-readable JSON for \`grepos status\`.
+  -v, --version       Show CLI version.
+  -h, --help          Show this help message.
 `);
 }
 
@@ -57,6 +76,15 @@ function parseOptions(argv) {
     mode: "vendored",
     json: false,
     forceAgents: false,
+    architect: false,
+    once: false,
+    debounce: undefined,
+    interval: undefined,
+    id: "",
+    configDir: "",
+    bookmarks: "",
+    folder: "",
+    maxDepth: undefined,
     positionals: [],
   };
 
@@ -78,10 +106,42 @@ function parseOptions(argv) {
       opts.mode = argv[++i];
     } else if (arg.startsWith("--mode=")) {
       opts.mode = arg.slice("--mode=".length);
+    } else if (arg === "--id" && i + 1 < argv.length) {
+      opts.id = argv[++i];
+    } else if (arg.startsWith("--id=")) {
+      opts.id = arg.slice("--id=".length);
+    } else if (arg === "--config-dir" && i + 1 < argv.length) {
+      opts.configDir = argv[++i];
+    } else if (arg.startsWith("--config-dir=")) {
+      opts.configDir = arg.slice("--config-dir=".length);
+    } else if (arg === "--bookmarks" && i + 1 < argv.length) {
+      opts.bookmarks = argv[++i];
+    } else if (arg.startsWith("--bookmarks=")) {
+      opts.bookmarks = arg.slice("--bookmarks=".length);
+    } else if (arg === "--folder" && i + 1 < argv.length) {
+      opts.folder = argv[++i];
+    } else if (arg.startsWith("--folder=")) {
+      opts.folder = arg.slice("--folder=".length);
+    } else if (arg === "--debounce" && i + 1 < argv.length) {
+      opts.debounce = Number(argv[++i]);
+    } else if (arg.startsWith("--debounce=")) {
+      opts.debounce = Number(arg.slice("--debounce=".length));
+    } else if (arg === "--interval" && i + 1 < argv.length) {
+      opts.interval = Number(argv[++i]);
+    } else if (arg.startsWith("--interval=")) {
+      opts.interval = Number(arg.slice("--interval=".length));
+    } else if (arg === "--max-depth" && i + 1 < argv.length) {
+      opts.maxDepth = Number(argv[++i]);
+    } else if (arg.startsWith("--max-depth=")) {
+      opts.maxDepth = Number(arg.slice("--max-depth=".length));
     } else if (arg === "--json") {
       opts.json = true;
     } else if (arg === "--force-agents") {
       opts.forceAgents = true;
+    } else if (arg === "--architect") {
+      opts.architect = true;
+    } else if (arg === "--once") {
+      opts.once = true;
     } else if (arg === "-h" || arg === "--help") {
       opts.help = true;
     } else if (arg === "-v" || arg === "--version") {
@@ -138,11 +198,12 @@ async function main() {
     process.stdout.write(
       [
         `Initialized grepos workspace: ${res.workspaceDir}`,
-        `  Badge:      ${res.badge}`,
-        `  Mailbox:    ${path.relative(res.workspaceDir, res.archiveDir) || ".mailbox/archive"}`,
-        `  .gitignore: ${res.gitignore.action}`,
-        `  AGENTS.md:  ${res.agents.action}`,
-        `  Hooks:      ${res.hooks.action} (${res.hooks.mode} mode)`,
+        `  Badge:        ${res.badge}`,
+        `  Mailbox:      ${path.relative(res.workspaceDir, res.archiveDir) || ".mailbox/archive"}`,
+        `  ARCHITECT.md: ${res.architect.action}`,
+        `  .gitignore:   ${res.gitignore.action}`,
+        `  AGENTS.md:    ${res.agents.action}`,
+        `  Hooks:        ${res.hooks.action} (${res.hooks.mode} mode)`,
       ].join("\n") + "\n",
     );
     return;
@@ -153,13 +214,15 @@ async function main() {
     const res = installHooks(targetDir, {
       badge: opts.badge,
       mode: opts.mode,
+      ensureArchitect: opts.architect,
     });
     process.stdout.write(
       [
         `Installed Antigravity hooks: ${res.hooksJsonPath}`,
-        `  Workspace:  ${res.workspaceDir}`,
-        `  Badge:      ${res.badge}`,
-        `  Mode:       ${res.mode} (${res.action})`,
+        `  Workspace:    ${res.workspaceDir}`,
+        `  Badge:        ${res.badge}`,
+        `  Mode:         ${res.mode} (${res.action})`,
+        `  ARCHITECT.md: ${res.architect.action}`,
       ].join("\n") + "\n",
     );
     return;
@@ -175,6 +238,77 @@ async function main() {
     } else {
       process.stdout.write(formatStatusTable(report));
     }
+    return;
+  }
+
+  if (command === "watch") {
+    const rootDir = opts.root || opts.dir || opts.positionals[0] || process.cwd();
+    if (opts.once) {
+      const scan = await scanAndDispatchOnce(rootDir, {
+        logger: (msg) => process.stdout.write(`${msg}\n`),
+      });
+      const dispatchedCount = scan.results.reduce((acc, r) => acc + r.dispatched.length, 0);
+      process.stdout.write(
+        `Scanned ${scan.results.length} workspace(s) under ${scan.rootDir}; dispatched ${dispatchedCount} task(s).\n`,
+      );
+      return;
+    }
+
+    const handle = await startMailboxWatcher(rootDir, {
+      debounceMs: opts.debounce,
+      sweepMs: opts.interval,
+    });
+    const shutdown = () => {
+      handle.close();
+      process.exit(0);
+    };
+    process.on("SIGINT", shutdown);
+    process.on("SIGTERM", shutdown);
+    return;
+  }
+
+  if (command === "install-sidecar") {
+    const rootDir = opts.root || opts.dir || opts.positionals[0] || process.cwd();
+    const res = installSidecar({
+      root: rootDir,
+      id: opts.id || undefined,
+      configDir: opts.configDir || undefined,
+      greposBinPath: __filename,
+    });
+    process.stdout.write(
+      [
+        `Installed Antigravity Sidecar: ${res.sidecarId}`,
+        `  sidecar.json: ${res.sidecarJsonPath}`,
+        `  config.json:  ${res.configJsonPath} (enabled: true)`,
+        `  backup:       ${res.backupPath || "(new config.json created)"}`,
+        `  watch root:   ${res.rootDir}`,
+      ].join("\n") + "\n",
+    );
+    return;
+  }
+
+  if (command === "sourcetree") {
+    const rootDir = opts.root || opts.dir || opts.positionals[0] || process.cwd();
+    const res = syncSourcetreeBookmarks({
+      root: rootDir,
+      bookmarksPath: opts.bookmarks || undefined,
+      folder: opts.folder || undefined,
+      maxDepth: opts.maxDepth,
+    });
+    const lines = [
+      `Sourcetree bookmark sync (${res.action})`,
+      `  root:      ${res.rootDir}`,
+      `  folder:    ${res.folderName}`,
+      `  repos:     ${res.repos.length} (${res.repos.map((r) => r.relPath).join(", ") || "none"})`,
+      `  bookmarks: ${res.bookmarksPath || "(not found)"}`,
+    ];
+    if (res.backupPath) lines.push(`  backup:    ${res.backupPath}`);
+    if (res.sourcetreeRunning) {
+      lines.push(
+        "  WARNING:   SourceTree.exe is currently running! Close SourceTree before re-running (or restart without saving changes) so its in-memory bookmark tree does not overwrite bookmarks.xml on exit.",
+      );
+    }
+    process.stdout.write(`${lines.join("\n")}\n`);
     return;
   }
 

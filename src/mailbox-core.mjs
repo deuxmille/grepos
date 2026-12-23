@@ -1,15 +1,19 @@
 /**
  * Zero-dependency asynchronous file mailbox core for `.mailbox/` & `.mailbox/archive/`.
  * Handles archive pruning, SHA-256 reply deduplication, task auto-archiving,
+ * conversationId persistence & read-only Antigravity metadata resolution,
  * and async Windows native Toast + sound + clipboard notification.
  */
 
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
 const STATE_FILE_NAME = ".state.json";
+const CONFIG_FILE_NAME = "config.json";
 const WINDOWS_POWERSHELL_APP_ID =
   "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe";
 
@@ -18,7 +22,8 @@ export function getMailboxPaths(workspaceDir) {
   const mailboxDir = path.join(rootDir, ".mailbox");
   const archiveDir = path.join(mailboxDir, "archive");
   const stateFile = path.join(mailboxDir, STATE_FILE_NAME);
-  return { rootDir, mailboxDir, archiveDir, stateFile };
+  const configFile = path.join(mailboxDir, CONFIG_FILE_NAME);
+  return { rootDir, mailboxDir, archiveDir, stateFile, configFile };
 }
 
 export function ensureMailboxDirs(workspaceDir) {
@@ -43,8 +48,14 @@ export function formatReviewCommand(badge, replyFileName) {
   return `看信：[${cleanBadge}] 已完成回单 ${cleanFile}，请审阅并归档。`;
 }
 
+export function formatWakeupCommand(taskFilePath, replyFilePath) {
+  const taskPath = path.resolve(String(taskFilePath || ""));
+  const replyPath = path.resolve(String(replyFilePath || ""));
+  return `请严格阅读并执行 ${taskPath}，完成后写入 <=30 行 ${replyPath} 并归档任务单。`;
+}
+
 /**
- * Strictly escape text for XML text nodes and attributes (Toast XML).
+ * Strictly escape text for XML text nodes and attributes (Toast XML & bookmarks.xml).
  */
 export function escapeXml(value) {
   return String(value ?? "")
@@ -63,6 +74,27 @@ export function escapePowerShellSingleQuoted(value) {
   return String(value ?? "")
     .replace(/\r?\n/g, " ")
     .replace(/'/g, "''");
+}
+
+/**
+ * Normalize a local filesystem path or `file://` URI for cross-platform equality checks.
+ */
+export function normalizeWorkspacePath(input) {
+  const raw = String(input || "").trim();
+  if (!raw) return "";
+  let fsPath = raw;
+  if (/^file:\/\//i.test(raw)) {
+    try {
+      fsPath = fileURLToPath(raw);
+    } catch {
+      fsPath = decodeURIComponent(raw.replace(/^file:\/\/\/?/i, ""));
+      if (/^[A-Za-z]:/.test(fsPath) === false && process.platform !== "win32") {
+        fsPath = `/${fsPath}`;
+      }
+    }
+  }
+  const resolved = path.resolve(fsPath).replace(/[\\/]+$/, "");
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
 /**
@@ -131,21 +163,47 @@ export function pruneArchived(workspaceDir) {
   return { pruned };
 }
 
-function loadState(stateFile) {
+function defaultState() {
+  return {
+    version: 1,
+    conversationId: "",
+    conversationUpdatedAt: "",
+    notifiedReplies: {},
+    dispatchedTasks: {},
+  };
+}
+
+function loadStateFromFile(stateFile) {
+  const base = defaultState();
   try {
     if (fs.existsSync(stateFile)) {
       const parsed = JSON.parse(fs.readFileSync(stateFile, "utf8"));
-      if (parsed && typeof parsed === "object" && parsed.notifiedReplies && typeof parsed.notifiedReplies === "object") {
-        return { version: 1, notifiedReplies: { ...parsed.notifiedReplies } };
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return {
+          ...base,
+          ...parsed,
+          version: 1,
+          conversationId: typeof parsed.conversationId === "string" ? parsed.conversationId.trim() : "",
+          conversationUpdatedAt:
+            typeof parsed.conversationUpdatedAt === "string" ? parsed.conversationUpdatedAt : "",
+          notifiedReplies:
+            parsed.notifiedReplies && typeof parsed.notifiedReplies === "object"
+              ? { ...parsed.notifiedReplies }
+              : {},
+          dispatchedTasks:
+            parsed.dispatchedTasks && typeof parsed.dispatchedTasks === "object"
+              ? { ...parsed.dispatchedTasks }
+              : {},
+        };
       }
     }
   } catch {
     // Recover cleanly from corrupt state
   }
-  return { version: 1, notifiedReplies: {} };
+  return base;
 }
 
-function saveState(stateFile, state) {
+function saveStateToFile(stateFile, state) {
   const payload = `${JSON.stringify(state, null, 2)}\n`;
   fs.mkdirSync(path.dirname(stateFile), { recursive: true });
   const tmpPath = `${stateFile}.${process.pid}.${Date.now()}.tmp`;
@@ -164,6 +222,304 @@ function saveState(stateFile, state) {
       // fail-open on state write error
     }
   }
+}
+
+export function loadMailboxState(workspaceDir) {
+  const { stateFile } = getMailboxPaths(workspaceDir);
+  return loadStateFromFile(stateFile);
+}
+
+export function saveMailboxState(workspaceDir, state) {
+  const { stateFile } = getMailboxPaths(workspaceDir);
+  saveStateToFile(stateFile, state);
+}
+
+/**
+ * Read optional `.mailbox/config.json` for a workspace.
+ * Defaults: `{ wakeupMode: "auto" }`.
+ */
+export function readMailboxConfig(workspaceDir) {
+  const { configFile } = getMailboxPaths(workspaceDir);
+  const defaults = {
+    wakeupMode: "auto",
+    badge: "",
+    conversationId: "",
+    model: "",
+  };
+  try {
+    if (!fs.existsSync(configFile)) return defaults;
+    const parsed = JSON.parse(fs.readFileSync(configFile, "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return defaults;
+    const mode = String(parsed.wakeupMode || "auto").trim().toLowerCase();
+    return {
+      wakeupMode: mode === "notify" ? "notify" : "auto",
+      badge: typeof parsed.badge === "string" ? parsed.badge.trim() : "",
+      conversationId: typeof parsed.conversationId === "string" ? parsed.conversationId.trim() : "",
+      model: typeof parsed.model === "string" ? parsed.model.trim() : "",
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+/**
+ * Persist the latest Antigravity conversationId into `.mailbox/.state.json`.
+ * Only writes when `.mailbox/` exists (unless createIfMissing=true) and value changed.
+ */
+export function recordConversationId(workspaceDir, conversationId, options = {}) {
+  const cleanId = String(conversationId || "").trim();
+  if (!cleanId) return { updated: false, conversationId: "" };
+
+  const { mailboxDir, stateFile } = getMailboxPaths(workspaceDir);
+  if (!fs.existsSync(mailboxDir)) {
+    if (!options.createIfMissing) return { updated: false, conversationId: "" };
+    fs.mkdirSync(mailboxDir, { recursive: true });
+  }
+
+  const state = loadStateFromFile(stateFile);
+  if (state.conversationId === cleanId && state.conversationUpdatedAt) {
+    return { updated: false, conversationId: cleanId };
+  }
+
+  state.conversationId = cleanId;
+  state.conversationUpdatedAt = new Date().toISOString();
+  saveStateToFile(stateFile, state);
+  return { updated: true, conversationId: cleanId };
+}
+
+function findMatchingProjectIds(geminiDir, normalizedTarget) {
+  const matched = new Set();
+  const projectsDir = path.join(geminiDir, "config", "projects");
+  if (!fs.existsSync(projectsDir)) return matched;
+  let entries;
+  try {
+    entries = fs.readdirSync(projectsDir, { withFileTypes: true });
+  } catch {
+    return matched;
+  }
+
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+    try {
+      const data = JSON.parse(fs.readFileSync(path.join(projectsDir, entry.name), "utf8"));
+      const resources = data?.projectResources?.resources;
+      if (!Array.isArray(resources)) continue;
+      const hit = resources.some((res) => normalizeWorkspacePath(res?.folderUri) === normalizedTarget);
+      if (hit && typeof data.id === "string" && data.id.trim()) {
+        matched.add(data.id.trim());
+      }
+    } catch {
+      // ignore malformed project files
+    }
+  }
+  return matched;
+}
+
+function readAnnotationFlags(appDataDir, conversationId) {
+  const annPath = path.join(appDataDir, "annotations", `${conversationId}.pbtxt`);
+  try {
+    if (!fs.existsSync(annPath)) return { archived: false, pinned: false };
+    const text = fs.readFileSync(annPath, "utf8");
+    return {
+      archived: /\barchived\s*:\s*true\b/i.test(text),
+      pinned: /\bpinned\s*:\s*true\b/i.test(text),
+    };
+  } catch {
+    return { archived: false, pinned: false };
+  }
+}
+
+function candidateAppDataDirs(geminiDir, explicitAppDataDirs) {
+  const list = [];
+  const seen = new Set();
+  const rawList = Array.isArray(explicitAppDataDirs)
+    ? explicitAppDataDirs
+    : [
+        process.env.ANTIGRAVITY_APP_DATA_DIR || "",
+        path.join(geminiDir, "antigravity"),
+        path.join(geminiDir, "antigravity-ide"),
+        path.join(geminiDir, "antigravity-cli"),
+      ];
+
+  for (const item of rawList) {
+    if (!item || !String(item).trim()) continue;
+    const resolved = path.resolve(String(item).trim());
+    const key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (fs.existsSync(resolved)) list.push(resolved);
+  }
+  return list;
+}
+
+function rowMatchesWorkspace(row, normalizedTarget, matchingProjectIds) {
+  if (row.project_id && matchingProjectIds.has(String(row.project_id).trim())) {
+    return true;
+  }
+  if (!row.workspace_uris) return false;
+  try {
+    const uris = JSON.parse(row.workspace_uris);
+    if (Array.isArray(uris)) {
+      return uris.some((uri) => normalizeWorkspacePath(uri) === normalizedTarget);
+    }
+  } catch {
+    // Fallback substring match if workspace_uris is non-JSON
+    return normalizeWorkspacePath(row.workspace_uris) === normalizedTarget;
+  }
+  return false;
+}
+
+/**
+ * Read-only fallback lookup against local `%USERPROFILE%\.gemini\` Antigravity
+ * SQLite summary index (`conversation_summaries.db`) + `annotations/*.pbtxt`
+ * + `config/projects/*.json`. Prefers unarchived, top-level, pinned conversations.
+ */
+export async function findConversationInGeminiStore(workspaceDir, options = {}) {
+  const normalizedTarget = normalizeWorkspacePath(workspaceDir);
+  if (!normalizedTarget) return null;
+
+  const geminiDir = path.resolve(
+    options.geminiDir || process.env.GEMINI_HOME || path.join(os.homedir(), ".gemini"),
+  );
+  const matchingProjectIds = findMatchingProjectIds(geminiDir, normalizedTarget);
+  const appDataDirs = candidateAppDataDirs(geminiDir, options.appDataDirs);
+
+  let DatabaseSync = null;
+  try {
+    const mod = await import("node:sqlite");
+    DatabaseSync = mod.DatabaseSync;
+  } catch {
+    DatabaseSync = null;
+  }
+
+  const candidates = [];
+
+  if (DatabaseSync) {
+    for (const appDataDir of appDataDirs) {
+      const dbPath = path.join(appDataDir, "conversation_summaries.db");
+      if (!fs.existsSync(dbPath)) continue;
+      let db;
+      try {
+        db = new DatabaseSync(dbPath, { open: true, readOnly: true });
+        const rows = db
+          .prepare(
+            "SELECT conversation_id, title, workspace_uris, project_id, parent_conversation_id, nesting_depth, last_modified_time, killed FROM conversation_summaries WHERE (parent_conversation_id = '' OR parent_conversation_id IS NULL) AND nesting_depth = 0 AND killed = 0 ORDER BY last_modified_time DESC",
+          )
+          .all();
+
+        for (const row of rows) {
+          if (!row?.conversation_id) continue;
+          if (!rowMatchesWorkspace(row, normalizedTarget, matchingProjectIds)) continue;
+          const flags = readAnnotationFlags(appDataDir, row.conversation_id);
+          if (flags.archived) continue;
+          candidates.push({
+            conversationId: String(row.conversation_id),
+            title: String(row.title || ""),
+            projectId: String(row.project_id || ""),
+            pinned: flags.pinned,
+            lastModifiedTime: String(row.last_modified_time || ""),
+            source: "gemini-sqlite",
+          });
+        }
+      } catch {
+        // Skip locked or incompatible DB cleanly
+      } finally {
+        try {
+          if (db) db.close();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  if (candidates.length > 0) {
+    candidates.sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      return b.lastModifiedTime.localeCompare(a.lastModifiedTime);
+    });
+    return candidates[0];
+  }
+
+  // Optional HTTP ConversationService fallback when running inside Antigravity without node:sqlite
+  if (
+    options.allowHttp !== false &&
+    matchingProjectIds.size > 0 &&
+    process.env.ANTIGRAVITY_LS_ADDRESS &&
+    process.env.ANTIGRAVITY_CSRF_TOKEN &&
+    typeof fetch === "function"
+  ) {
+    for (const projectId of matchingProjectIds) {
+      try {
+        const res = await fetch(
+          `http://${process.env.ANTIGRAVITY_LS_ADDRESS}/product.v1.ConversationService/ListConversations`,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "Connect-Protocol-Version": "1",
+              "x-antigravity-csrf-token": process.env.ANTIGRAVITY_CSRF_TOKEN,
+            },
+            body: JSON.stringify({ projectId, includeArchived: false, pageSize: 20 }),
+            signal: AbortSignal.timeout(3000),
+          },
+        );
+        if (!res.ok) continue;
+        const data = await res.json();
+        const convs = Array.isArray(data?.conversations) ? data.conversations : [];
+        const filtered = convs
+          .filter((c) => c?.id && !c?.metadata?.parentConversationId && !c?.annotations?.archived)
+          .sort((a, b) => {
+            const aPinned = Boolean(a?.annotations?.pinned);
+            const bPinned = Boolean(b?.annotations?.pinned);
+            if (aPinned !== bPinned) return aPinned ? -1 : 1;
+            return String(b?.state?.updateTime || "").localeCompare(String(a?.state?.updateTime || ""));
+          });
+        if (filtered.length > 0) {
+          return {
+            conversationId: String(filtered[0].id),
+            title: String(filtered[0]?.annotations?.title || filtered[0]?.state?.summary || ""),
+            projectId,
+            pinned: Boolean(filtered[0]?.annotations?.pinned),
+            lastModifiedTime: String(filtered[0]?.state?.updateTime || ""),
+            source: "conversation-service",
+          };
+        }
+      } catch {
+        // fail open
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Resolve the target Antigravity conversationId for a workspace:
+ * 1. `.mailbox/config.json` explicit `conversationId`
+ * 2. `.mailbox/.state.json` `conversationId` (recorded by hooks)
+ * 3. Read-only fallback lookup in `%USERPROFILE%\.gemini\` local Antigravity metadata
+ */
+export async function resolveConversationId(workspaceDir, options = {}) {
+  const cfg = readMailboxConfig(workspaceDir);
+  if (cfg.conversationId) {
+    return { conversationId: cfg.conversationId, source: "config", pinned: true };
+  }
+
+  const state = loadMailboxState(workspaceDir);
+  if (state.conversationId) {
+    return { conversationId: state.conversationId, source: "state", pinned: false };
+  }
+
+  const discovered = await findConversationInGeminiStore(workspaceDir, options);
+  if (discovered?.conversationId) {
+    if (options.persistDiscovered !== false) {
+      recordConversationId(workspaceDir, discovered.conversationId);
+    }
+    return discovered;
+  }
+
+  return null;
 }
 
 export function sha256File(filePath) {
@@ -204,7 +560,7 @@ function archiveMatchingTask(mailboxDir, archiveDir, replyFileName) {
 
 /**
  * Build a Windows PowerShell 5.1 script that:
- * 1. Copies the exact review prompt to the clipboard via Set-Clipboard (lossless UTF-16).
+ * 1. Copies the exact command to the clipboard via Set-Clipboard (lossless UTF-16).
  * 2. Plays a native system alert sound.
  * 3. Displays a native Windows Toast notification with strictly XML-escaped fields.
  */
@@ -247,12 +603,23 @@ function resolveWindowsPowerShell() {
 /**
  * Fire an asynchronous, non-blocking notification + clipboard copy.
  */
-export function dispatchNotification({ badge, file, command, platform = process.platform }) {
-  const title = `[${badge}] grepos 回单就绪`;
-  const body = `${file}（已复制看信口令到剪贴板）`;
+export function dispatchNotification({
+  badge,
+  file,
+  command,
+  title,
+  body,
+  platform = process.platform,
+}) {
+  const toastTitle = title || `[${badge}] grepos 回单就绪`;
+  const toastBody = body || `${file}（已复制看信口令到剪贴板）`;
 
   if (platform === "win32") {
-    const script = buildWindowsNotificationScript({ title, body, clipboardText: command });
+    const script = buildWindowsNotificationScript({
+      title: toastTitle,
+      body: toastBody,
+      clipboardText: command,
+    });
     const encoded = Buffer.from(script, "utf16le").toString("base64");
     const psExe = resolveWindowsPowerShell();
     try {
@@ -280,7 +647,10 @@ export function dispatchNotification({ badge, file, command, platform = process.
       const esc = (s) => String(s).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
       const notify = spawn(
         "osascript",
-        ["-e", `display notification "${esc(body)}" with title "${esc(title)}" sound name "Glass"`],
+        [
+          "-e",
+          `display notification "${esc(toastBody)}" with title "${esc(toastTitle)}" sound name "Glass"`,
+        ],
         { detached: true, stdio: "ignore" },
       );
       notify.unref();
@@ -319,7 +689,7 @@ export function handleReplies(workspaceDir, options = {}) {
   const { exists, replies } = listMailboxItems(workspaceDir);
   if (!exists) return result;
 
-  const state = loadState(stateFile);
+  const state = loadStateFromFile(stateFile);
   let stateDirty = false;
 
   // Prune stale state keys for replies that have already been removed/archived
@@ -360,7 +730,7 @@ export function handleReplies(workspaceDir, options = {}) {
   }
 
   if (stateDirty) {
-    saveState(stateFile, state);
+    saveStateToFile(stateFile, state);
   }
 
   if (notifyFn) {

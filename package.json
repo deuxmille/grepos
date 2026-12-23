@@ -16,7 +16,10 @@
     "./mailbox-core": "./src/mailbox-core.mjs",
     "./hooks-runner": "./src/hooks-runner.mjs",
     "./templates": "./src/templates.mjs",
-    "./status": "./src/status.mjs"
+    "./status": "./src/status.mjs",
+    "./watcher": "./src/watcher.mjs",
+    "./sidecar": "./src/sidecar.mjs",
+    "./sourcetree": "./src/sourcetree.mjs"
   },
   "files": [
     "bin/",

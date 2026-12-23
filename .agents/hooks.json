@@ -4,7 +4,7 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "node -e \"var f=require('fs'),p=require('path'),u=require('url'),h=0;for(var r of['grepos/hooks-runner.mjs','.agents/grepos/hooks-runner.mjs','../src/hooks-runner.mjs','src/hooks-runner.mjs']){var s=p.resolve(r);if(f.existsSync(s)){h=1;import(u.pathToFileURL(s).href).then(function(m){return m.runHookCli(process.argv.slice(1))}).catch(function(){process.stdout.write('{}')});break;}}if(h===0)process.stdout.write('{}')\" -- session-start --badge GREPOS",
+        "command": "node -e \"var f=require('fs'),p=require('path'),u=require('url'),h=0;for(var r of['grepos/hooks-runner.mjs','.agents/grepos/hooks-runner.mjs','../src/hooks-runner.mjs','src/hooks-runner.mjs']){var s=p.resolve(r);if(f.existsSync(s)){h=1;import(u.pathToFileURL(s).href).then(function(m){return m.runHookCli(process.argv.slice(1))}).catch(function(){process.stdout.write('{}')});break;}}if(h===0)process.stdout.write('{}')\" -- session-start --badge GREPOS_KIT",
         "timeout": 10
       }
     ],
@@ -14,7 +14,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node -e \"var f=require('fs'),p=require('path'),u=require('url'),h=0;for(var r of['grepos/hooks-runner.mjs','.agents/grepos/hooks-runner.mjs','../src/hooks-runner.mjs','src/hooks-runner.mjs']){var s=p.resolve(r);if(f.existsSync(s)){h=1;import(u.pathToFileURL(s).href).then(function(m){return m.runHookCli(process.argv.slice(1))}).catch(function(){process.stdout.write('{}')});break;}}if(h===0)process.stdout.write('{}')\" -- pre-tool-use --badge GREPOS",
+            "command": "node -e \"var f=require('fs'),p=require('path'),u=require('url'),h=0;for(var r of['grepos/hooks-runner.mjs','.agents/grepos/hooks-runner.mjs','../src/hooks-runner.mjs','src/hooks-runner.mjs']){var s=p.resolve(r);if(f.existsSync(s)){h=1;import(u.pathToFileURL(s).href).then(function(m){return m.runHookCli(process.argv.slice(1))}).catch(function(){process.stdout.write('{}')});break;}}if(h===0)process.stdout.write('{}')\" -- pre-tool-use --badge GREPOS_KIT",
             "timeout": 10
           }
         ]
@@ -26,7 +26,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node -e \"var f=require('fs'),p=require('path'),u=require('url'),h=0;for(var r of['grepos/hooks-runner.mjs','.agents/grepos/hooks-runner.mjs','../src/hooks-runner.mjs','src/hooks-runner.mjs']){var s=p.resolve(r);if(f.existsSync(s)){h=1;import(u.pathToFileURL(s).href).then(function(m){return m.runHookCli(process.argv.slice(1))}).catch(function(){process.stdout.write('{}')});break;}}if(h===0)process.stdout.write('{}')\" -- post-tool-use --badge GREPOS",
+            "command": "node -e \"var f=require('fs'),p=require('path'),u=require('url'),h=0;for(var r of['grepos/hooks-runner.mjs','.agents/grepos/hooks-runner.mjs','../src/hooks-runner.mjs','src/hooks-runner.mjs']){var s=p.resolve(r);if(f.existsSync(s)){h=1;import(u.pathToFileURL(s).href).then(function(m){return m.runHookCli(process.argv.slice(1))}).catch(function(){process.stdout.write('{}')});break;}}if(h===0)process.stdout.write('{}')\" -- post-tool-use --badge GREPOS_KIT",
             "timeout": 10
           }
         ]
@@ -35,7 +35,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "node -e \"var f=require('fs'),p=require('path'),u=require('url'),h=0;for(var r of['grepos/hooks-runner.mjs','.agents/grepos/hooks-runner.mjs','../src/hooks-runner.mjs','src/hooks-runner.mjs']){var s=p.resolve(r);if(f.existsSync(s)){h=1;import(u.pathToFileURL(s).href).then(function(m){return m.runHookCli(process.argv.slice(1))}).catch(function(){process.stdout.write('{}')});break;}}if(h===0)process.stdout.write('{}')\" -- stop --badge GREPOS",
+        "command": "node -e \"var f=require('fs'),p=require('path'),u=require('url'),h=0;for(var r of['grepos/hooks-runner.mjs','.agents/grepos/hooks-runner.mjs','../src/hooks-runner.mjs','src/hooks-runner.mjs']){var s=p.resolve(r);if(f.existsSync(s)){h=1;import(u.pathToFileURL(s).href).then(function(m){return m.runHookCli(process.argv.slice(1))}).catch(function(){process.stdout.write('{}')});break;}}if(h===0)process.stdout.write('{}')\" -- stop --badge GREPOS_KIT",
         "timeout": 10
       }
     ]

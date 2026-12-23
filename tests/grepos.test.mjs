@@ -11,13 +11,21 @@ import {
   buildWindowsNotificationScript,
   escapePowerShellSingleQuoted,
   escapeXml,
+  findConversationInGeminiStore,
   formatReviewCommand,
+  formatWakeupCommand,
   handleReplies,
+  loadMailboxState,
   pruneArchived,
+  recordConversationId,
+  resolveConversationId,
 } from "../src/mailbox-core.mjs";
 import { processHookEvent } from "../src/hooks-runner.mjs";
-import { buildAgentsTemplate, initWorkspace, installHooks } from "../src/templates.mjs";
+import { buildAgentsTemplate, ensureArchitectDoc, initWorkspace, installHooks } from "../src/templates.mjs";
 import { formatStatusTable, scanStatus } from "../src/status.mjs";
+import { dispatchTaskWakeup, scanAndDispatchOnce, startMailboxWatcher } from "../src/watcher.mjs";
+import { installSidecar } from "../src/sidecar.mjs";
+import { discoverGitRepos, mergeBookmarksXml, syncSourcetreeBookmarks } from "../src/sourcetree.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -398,6 +406,344 @@ test("scanStatus summarizes multiple workspaces without scanning .mailbox/archiv
     assert.doesNotMatch(table, /000_old\.task\.md/);
   } finally {
     rmDirSafe(root);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 3b. conversationId persistence/fallback, ARCHITECT.md, watcher, sidecar, sourcetree
+// ---------------------------------------------------------------------------
+
+test("hooks-runner records conversationId and resolveConversationId falls back to local Gemini SQLite", async () => {
+  const tmp = makeTempDir("grepos-conv-");
+  try {
+    const ws = path.join(tmp, "acme-shop");
+    initWorkspace(ws, { badge: "ACME" });
+
+    // ARCHITECT.md created by initWorkspace and never overwritten when user customizes it
+    const archPath = path.join(ws, ".mailbox", "ARCHITECT.md");
+    assert.equal(fs.existsSync(archPath), true);
+    fs.writeFileSync(archPath, "# Custom Architect\n", "utf8");
+    assert.equal(ensureArchitectDoc(ws).action, "kept");
+    assert.equal(fs.readFileSync(archPath, "utf8"), "# Custom Architect\n");
+
+    // Prepare mock ~/.gemini store with SQLite + annotations + project json
+    const fakeGemini = path.join(tmp, "fake-gemini");
+    const appData = path.join(fakeGemini, "antigravity");
+    const annDir = path.join(appData, "annotations");
+    const projDir = path.join(fakeGemini, "config", "projects");
+    fs.mkdirSync(annDir, { recursive: true });
+    fs.mkdirSync(projDir, { recursive: true });
+
+    const { pathToFileURL } = await import("node:url");
+    const wsUri = pathToFileURL(ws).href;
+    fs.writeFileSync(
+      path.join(projDir, "proj-acme.json"),
+      JSON.stringify({ id: "proj-acme", projectResources: { resources: [{ folderUri: wsUri }] } }),
+      "utf8",
+    );
+
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(path.join(appData, "conversation_summaries.db"));
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id text PRIMARY KEY,
+        title text NOT NULL DEFAULT "",
+        workspace_uris text NOT NULL,
+        project_id text NOT NULL DEFAULT "",
+        parent_conversation_id text NOT NULL DEFAULT "",
+        nesting_depth integer NOT NULL DEFAULT 0,
+        last_modified_time datetime NOT NULL,
+        killed numeric NOT NULL DEFAULT 0
+      );
+    `);
+    const ins = db.prepare(
+      "INSERT INTO conversation_summaries (conversation_id, title, workspace_uris, project_id, parent_conversation_id, nesting_depth, last_modified_time, killed) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    );
+    // Archived newest -> must be excluded
+    ins.run("conv-archived", "Archived", JSON.stringify([wsUri]), "proj-acme", "", 0, "2026-12-23 16:00:00+00:00", 0);
+    // Subagent -> must be excluded
+    ins.run("conv-subagent", "Sub", JSON.stringify([wsUri]), "proj-acme", "conv-pinned", 1, "2026-12-23 15:59:00+00:00", 0);
+    // Unpinned newer
+    ins.run("conv-unpinned", "Unpinned", JSON.stringify([wsUri]), "proj-acme", "", 0, "2026-12-23 15:50:00+00:00", 0);
+    // Pinned slightly older -> must win because pinned=true
+    ins.run("conv-pinned", "Pinned Executor", JSON.stringify([wsUri]), "proj-acme", "", 0, "2026-12-23 15:40:00+00:00", 0);
+    db.close();
+
+    fs.writeFileSync(path.join(annDir, "conv-archived.pbtxt"), 'title:"Archived" archived:true pinned:true', "utf8");
+    fs.writeFileSync(path.join(annDir, "conv-pinned.pbtxt"), 'title:"Pinned Executor" pinned:true', "utf8");
+
+    // Fallback resolves pinned unarchived conversation and caches it in .state.json
+    const discovered = await findConversationInGeminiStore(ws, { geminiDir: fakeGemini, allowHttp: false });
+    assert.equal(discovered?.conversationId, "conv-pinned");
+    assert.equal(discovered?.pinned, true);
+
+    const resolved1 = await resolveConversationId(ws, { geminiDir: fakeGemini, allowHttp: false });
+    assert.equal(resolved1?.conversationId, "conv-pinned");
+    assert.equal(loadMailboxState(ws).conversationId, "conv-pinned");
+
+    // Hook event updates conversationId in .state.json while preserving existing keys
+    processHookEvent(
+      "PreToolUse",
+      {
+        cwd: ws,
+        conversationId: "conv-from-hook",
+        toolCall: { id: "t1", name: "run_command", args: { CommandLine: "node -v" } },
+      },
+      { badge: "ACME" },
+    );
+    assert.equal(loadMailboxState(ws).conversationId, "conv-from-hook");
+
+    // Explicit .mailbox/config.json conversationId has highest priority
+    fs.writeFileSync(
+      path.join(ws, ".mailbox", "config.json"),
+      JSON.stringify({ conversationId: "conv-explicit" }),
+      "utf8",
+    );
+    const resolvedExplicit = await resolveConversationId(ws, { geminiDir: fakeGemini, allowHttp: false });
+    assert.equal(resolvedExplicit?.conversationId, "conv-explicit");
+    assert.equal(resolvedExplicit?.source, "config");
+  } finally {
+    rmDirSafe(tmp);
+  }
+});
+
+test("watcher deduplicates tasks by SHA-256, respects wakeupMode, and cascades agentapi -> agy fallback", async () => {
+  const root = makeTempDir("grepos-watch-");
+  try {
+    const wsAuto = path.join(root, "acme-shop");
+    const wsNotify = path.join(root, "quant-engine");
+    initWorkspace(wsAuto, { badge: "ACME" });
+    initWorkspace(wsNotify, { badge: "QUANT" });
+    recordConversationId(wsAuto, "conv-acme-1");
+    fs.writeFileSync(path.join(wsNotify, ".mailbox", "config.json"), JSON.stringify({ wakeupMode: "notify" }), "utf8");
+
+    const taskAuto = path.join(wsAuto, ".mailbox", "001_checkout.task.md");
+    const replyAuto = path.join(wsAuto, ".mailbox", "001_checkout.reply.md");
+    fs.writeFileSync(taskAuto, "# Task 001\n", "utf8");
+    // Archived task must never be dispatched
+    fs.writeFileSync(path.join(wsAuto, ".mailbox", "archive", "000_old.task.md"), "# Old\n", "utf8");
+    // Task that already has a top-level reply must be skipped
+    fs.writeFileSync(path.join(wsAuto, ".mailbox", "002_done.task.md"), "# Already done\n", "utf8");
+    fs.writeFileSync(path.join(wsAuto, ".mailbox", "002_done.reply.md"), "Status: DONE\n", "utf8");
+
+    const taskNotify = path.join(wsNotify, ".mailbox", "001_risk.task.md");
+    fs.writeFileSync(taskNotify, "# Risk check\n", "utf8");
+
+    const execCalls = [];
+    const notifications = [];
+    const fakeAgentApi = { bin: "fake-ls.exe", prefixArgs: ["agentapi"] };
+
+    const scan1 = await scanAndDispatchOnce(root, {
+      agentApi: fakeAgentApi,
+      agyBin: "",
+      execFileFn: async (bin, args) => {
+        execCalls.push({ bin, args });
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      },
+      notifyFn: (evt) => notifications.push(evt),
+    });
+
+    assert.equal(execCalls.length, 1);
+    assert.deepEqual(execCalls[0].args, [
+      "agentapi",
+      "send-message",
+      "--as-user",
+      "conv-acme-1",
+      formatWakeupCommand(taskAuto, replyAuto),
+    ]);
+    assert.equal(notifications.length, 1);
+    assert.match(notifications[0].command, /001_risk\.task\.md/);
+    assert.equal(scan1.results.reduce((n, r) => n + r.dispatched.length, 0), 2);
+
+    // Second scan with unchanged content must NOT re-dispatch
+    const scan2 = await scanAndDispatchOnce(root, {
+      agentApi: fakeAgentApi,
+      agyBin: "",
+      execFileFn: async () => {
+        throw new Error("Should not re-dispatch identical SHA-256");
+      },
+      notifyFn: () => {
+        throw new Error("Should not re-notify identical SHA-256");
+      },
+    });
+    assert.equal(scan2.results.reduce((n, r) => n + r.dispatched.length, 0), 0);
+
+    // Fallback test: --as-user fails -> plain agentapi fails -> falls back to agy CLI
+    const agyCalls = [];
+    const fallbackOutcome = await dispatchTaskWakeup(
+      {
+        workspaceDir: wsAuto,
+        taskFile: "003_fallback.task.md",
+        taskPath: path.join(wsAuto, ".mailbox", "003_fallback.task.md"),
+        replyPath: path.join(wsAuto, ".mailbox", "003_fallback.reply.md"),
+        badge: "ACME",
+        prompt: "run 003",
+        config: { wakeupMode: "auto" },
+      },
+      {
+        agentApi: fakeAgentApi,
+        agyBin: "fake-agy.exe",
+        execFileFn: async () => ({ ok: false, code: 1, stdout: "", stderr: "unavailable" }),
+        spawnAgyFn: async (bin, args, cwd) => {
+          agyCalls.push({ bin, args, cwd });
+          return { ok: true };
+        },
+        disableNotifications: true,
+      },
+    );
+    assert.equal(fallbackOutcome.ok, true);
+    assert.equal(fallbackOutcome.method, "agy-conversation");
+    assert.equal(agyCalls.length, 1);
+    assert.deepEqual(agyCalls[0].args, ["--conversation", "conv-acme-1", "-p", "run 003"]);
+
+    // Live fs.watch smoke test picks up newly dropped task file and closes cleanly
+    const liveDispatched = [];
+    const watcher = await startMailboxWatcher(root, {
+      debounceMs: 40,
+      sweepMs: 0,
+      logger: () => {},
+      dispatchFn: async (info) => {
+        liveDispatched.push(info.taskFile);
+        return { ok: true, method: "mock", conversationId: info.conversationId };
+      },
+    });
+    try {
+      fs.writeFileSync(path.join(wsAuto, ".mailbox", "004_live.task.md"), "# Live task\n", "utf8");
+      const deadline = Date.now() + 2500;
+      while (!liveDispatched.includes("004_live.task.md") && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.ok(liveDispatched.includes("004_live.task.md"), "fs.watch should dispatch newly created task");
+    } finally {
+      watcher.close();
+    }
+  } finally {
+    rmDirSafe(root);
+  }
+});
+
+test("installSidecar writes sidecar.json, backs up config.json, and merges without clobbering existing settings", () => {
+  const tmp = makeTempDir("grepos-sidecar-");
+  try {
+    const watchRoot = path.join(tmp, "workspaces");
+    const configDir = path.join(tmp, "gemini-config");
+    fs.mkdirSync(watchRoot, { recursive: true });
+    fs.mkdirSync(configDir, { recursive: true });
+
+    const originalConfig = {
+      plugins: { "sample-plugin": { enabled: true } },
+      sidecars: { "other-sidecar": { enabled: false, projectId: "proj-1" } },
+      userSettings: { fontSize: 16 },
+    };
+    const configPath = path.join(configDir, "config.json");
+    fs.writeFileSync(configPath, JSON.stringify(originalConfig, null, 2), "utf8");
+
+    const res = installSidecar({
+      root: watchRoot,
+      configDir,
+      nodePath: "node",
+      greposBinPath: path.join(REPO_ROOT, "bin", "grepos.mjs"),
+      now: new Date(2026, 11, 23, 23, 45, 0),
+    });
+
+    assert.equal(fs.existsSync(res.sidecarJsonPath), true);
+    assert.equal(fs.existsSync(res.backupPath), true);
+    assert.deepEqual(JSON.parse(fs.readFileSync(res.backupPath, "utf8")), originalConfig);
+
+    const manifest = JSON.parse(fs.readFileSync(res.sidecarJsonPath, "utf8"));
+    assert.equal(manifest.display_name, "Grepos Mailbox Auto-Wakeup");
+    assert.equal(manifest.restart_policy, "always");
+    assert.equal(manifest.command, "node");
+    assert.deepEqual(manifest.args.slice(1), ["watch", "--root", watchRoot]);
+
+    const merged = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    assert.deepEqual(merged.plugins, originalConfig.plugins);
+    assert.deepEqual(merged.userSettings, originalConfig.userSettings);
+    assert.deepEqual(merged.sidecars["other-sidecar"], originalConfig.sidecars["other-sidecar"]);
+    assert.equal(merged.sidecars["grepos-mailbox"].enabled, true);
+  } finally {
+    rmDirSafe(tmp);
+  }
+});
+
+test("sourcetree discovers repos up to depth 3, backs up bookmarks.xml, and idempotently merges grepos folder", () => {
+  const tmp = makeTempDir("grepos-st-");
+  try {
+    const root = path.join(tmp, "workspace-root");
+    fs.mkdirSync(path.join(root, "acme-shop", "core", ".git"), { recursive: true });
+    fs.mkdirSync(path.join(root, "acme-shop", "app"), { recursive: true });
+    fs.writeFileSync(path.join(root, "acme-shop", "app", ".git"), "gitdir: ../.git/worktrees/app\n", "utf8");
+    fs.mkdirSync(path.join(root, "quant-engine", ".git"), { recursive: true });
+    fs.mkdirSync(path.join(root, "deep", "l2", "l3", ".git"), { recursive: true });
+    // Depth 4 must be ignored when maxDepth=3
+    fs.mkdirSync(path.join(root, "deep2", "l2", "l3", "l4", ".git"), { recursive: true });
+
+    const repos = discoverGitRepos(root, { maxDepth: 3 });
+    assert.deepEqual(
+      repos.map((r) => r.relPath),
+      ["acme-shop/app", "acme-shop/core", "deep/l2/l3", "quant-engine"],
+    );
+
+    const originalXml = [
+      '<?xml version="1.0" encoding="utf-8"?>',
+      '<ArrayOfTreeViewNode xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">',
+      '  <TreeViewNode xsi:type="BookmarkNode">',
+      "    <Level>0</Level>",
+      "    <IsExpanded>false</IsExpanded>",
+      "    <IsLeaf>true</IsLeaf>",
+      "    <Name>existing-repo</Name>",
+      "    <Children />",
+      "    <CanSelect>true</CanSelect>",
+      "    <HasError>false</HasError>",
+      "    <Path>C:\\example\\existing-repo</Path>",
+      "    <RepoType>Git</RepoType>",
+      "  </TreeViewNode>",
+      "</ArrayOfTreeViewNode>",
+    ].join("\r\n");
+
+    const bookmarksPath = path.join(tmp, "bookmarks.xml");
+    fs.writeFileSync(bookmarksPath, originalXml, "utf8");
+
+    const first = syncSourcetreeBookmarks({
+      root,
+      bookmarksPath,
+      checkRunningFn: () => true,
+      now: new Date(2026, 11, 23, 23, 50, 0),
+    });
+    assert.equal(first.action, "added");
+    assert.equal(first.sourcetreeRunning, true);
+    assert.equal(fs.existsSync(first.backupPath), true);
+    assert.equal(fs.readFileSync(first.backupPath, "utf8"), originalXml);
+
+    const xmlAfterFirst = fs.readFileSync(bookmarksPath, "utf8");
+    assert.match(xmlAfterFirst, /<Name>existing-repo<\/Name>/);
+    assert.match(xmlAfterFirst, /<TreeViewNode xsi:type="BookmarkFolderNode">/);
+    assert.match(xmlAfterFirst, /<Name>grepos<\/Name>/);
+    assert.match(xmlAfterFirst, /<Name>acme-shop<\/Name>/);
+    assert.match(xmlAfterFirst, /<Name>quant-engine<\/Name>/);
+
+    // Second sync replaces existing grepos folder idempotently (still exactly 1 <Name>grepos</Name>)
+    const second = syncSourcetreeBookmarks({
+      root,
+      bookmarksPath,
+      checkRunningFn: () => false,
+      now: new Date(2026, 11, 23, 23, 51, 0),
+    });
+    assert.equal(second.action, "updated");
+    const xmlAfterSecond = fs.readFileSync(bookmarksPath, "utf8");
+    assert.equal((xmlAfterSecond.match(/<Name>grepos<\/Name>/g) || []).length, 1);
+    assert.match(xmlAfterSecond, /<Name>existing-repo<\/Name>/);
+
+    // Also verify mergeBookmarksXml handles self-closing empty root
+    const emptyMerged = mergeBookmarksXml(
+      '<?xml version="1.0" encoding="utf-8"?>\n<ArrayOfTreeViewNode xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" />',
+      "grepos",
+      repos,
+    );
+    assert.equal(emptyMerged.action, "created");
+    assert.match(emptyMerged.xml, /<\/ArrayOfTreeViewNode>/);
+  } finally {
+    rmDirSafe(tmp);
   }
 });
 

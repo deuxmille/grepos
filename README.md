@@ -17,8 +17,9 @@
 
 ```mermaid
 flowchart LR
-    Brain["Gemini Desktop (Connected Folders)<br/>Cross-Repo Architect / Reviewer"]
+    Brain["Gemini Desktop (Connected Folders)<br/>Cross-Repo Architect (.mailbox/ARCHITECT.md)"]
     Task[".mailbox/001_feature.task.md"]
+    Sidecar["Antigravity Sidecar (grepos watch)<br/>agentapi send-message --as-user"]
     Exec["Antigravity IDE / agy CLI<br/>Single-Repo Executor (/rename pinned)"]
     HookPre["PreToolUse Hook<br/>safety-guard.mjs"]
     Reply[".mailbox/001_feature.reply.md<br/>(<= 30 lines)"]
@@ -27,14 +28,15 @@ flowchart LR
     Archive[".mailbox/archive/<br/>Auto-archived & pruned"]
 
     Brain -- "1. Dispatch scoped task" --> Task
-    Task -- "2. SessionStart check" --> Exec
-    Exec -- "3. Shell safety gate" --> HookPre
-    Exec -- "4. Write concise receipt" --> Reply
-    Reply -- "5. Auto-archive task + notify once" --> HookDone
+    Task -- "2. fs.watch auto-wakeup" --> Sidecar
+    Sidecar -- "3. Wake pinned IDE session" --> Exec
+    Exec -- "4. Shell safety gate" --> HookPre
+    Exec -- "5. Write concise receipt" --> Reply
+    Reply -- "6. Auto-archive task + notify once" --> HookDone
     HookDone --> Notify
-    Notify -- "6. Paste 1-line review trigger" --> Brain
-    Brain -- "7. Archive reply" --> Archive
-    Archive -. "8. Next SessionStart prunes leftovers" .-> Task
+    Notify -- "7. Paste 1-line review trigger" --> Brain
+    Brain -- "8. Archive reply" --> Archive
+    Archive -. "9. Next SessionStart prunes leftovers" .-> Task
 ```
 
 Workspace layout under a single connected root (e.g. `C:\grepos\`):
@@ -112,19 +114,31 @@ Open each repository in Antigravity and immediately name its dedicated conversat
 
 Keep **one** long-lived Gemini Desktop conversation connected to `C:\grepos` as the architect/reviewer, and **one** `/rename`-pinned Antigravity session per repository as its executor.
 
-### Step 3: Run the Zero-Polling Loop / 跑通零轮询闭环
+### Step 3: Enable Auto-Wakeup Sidecar & Sourcetree Sync / 开启自动唤醒 Sidecar 与 Sourcetree 同步
 
-1. **Dispatch (Gemini Desktop)**: Ask Gemini to write `C:\grepos\acme-shop\.mailbox\001_cart_fix.task.md`.
-2. **Execute (Antigravity)**: Tell the `[ACME]` session to execute `.mailbox/001_cart_fix.task.md` and write a `<= 30`-line `.reply.md`.
-3. **Notify Automatically (`PostToolUse` / `Stop` hook)**: The moment `001_cart_fix.reply.md` is written:
+```powershell
+# Install and enable the official Antigravity Sidecar (`grepos-mailbox`)
+# Automatically backs up ~/.gemini/config/config.json before merging
+node path\to\grepos\bin\grepos.mjs install-sidecar --root C:\grepos
+
+# Optional: sync all Git repositories under your root (depth <= 3) into Sourcetree bookmarks.xml
+node path\to\grepos\bin\grepos.mjs sourcetree --root C:\grepos
+```
+
+### Step 4: Run the Full-Auto Loop / 跑通全自动闭环
+
+1. **Align Architect (Gemini Desktop)**: Open a Gemini Desktop conversation mounted on your workspace and send `读 .mailbox/ARCHITECT.md 就位`.
+2. **Dispatch (Gemini Desktop)**: Ask Gemini to write `C:\grepos\acme-shop\.mailbox\001_cart_fix.task.md`.
+3. **Auto-Wakeup (Antigravity Sidecar)**: `grepos watch` detects the new `.task.md` (SHA-256 deduplicated in `.mailbox/.state.json`), resolves the workspace's pinned `conversationId` (`.mailbox/.state.json` -> read-only local Antigravity index), and wakes it automatically via `agentapi send-message --as-user` (with `agy` CLI fallback). Set `{"wakeupMode": "notify"}` in `.mailbox/config.json` to switch a specific workspace back to Toast + clipboard manual confirmation.
+4. **Notify Automatically (`PostToolUse` / `Stop` hook)**: The moment `001_cart_fix.reply.md` is written:
    - `grepos` archives `001_cart_fix.task.md` into `.mailbox/archive/` if still in top-level `.mailbox/`.
    - SHA-256 deduplication in `.mailbox/.state.json` guarantees each receipt notifies **exactly once**.
    - On Windows, an async hidden PowerShell worker pops a native **Toast**, plays a subtle alert sound, and copies:
      ```text
      看信：[ACME] 已完成回单 001_cart_fix.reply.md，请审阅并归档。
      ```
-4. **Review & Archive (Gemini Desktop)**: Press `Ctrl+V` + `Enter` in Gemini Desktop. Gemini reads the `<= 30`-line receipt and archives it.
-5. **Auto-Prune (`SessionStart` hook)**: Whenever a new Antigravity session starts, any top-level file whose non-empty copy already exists in `.mailbox/archive/` is automatically cleaned up.
+5. **Review & Archive (Gemini Desktop)**: Press `Ctrl+V` + `Enter` in Gemini Desktop. Gemini reads the `<= 30`-line receipt and archives it.
+6. **Auto-Prune (`SessionStart` hook)**: Whenever a new Antigravity session starts, any top-level file whose non-empty copy already exists in `.mailbox/archive/` is automatically cleaned up.
 
 ---
 
@@ -132,10 +146,13 @@ Keep **one** long-lived Gemini Desktop conversation connected to `C:\grepos` as 
 
 | Command | Description |
 | :--- | :--- |
-| `grepos init [--badge <BADGE>] [--dir <path>] [--mode vendored\|global\|linked]` | Idempotently creates `.mailbox/archive/`, adds `.mailbox/` to `.gitignore`, creates a `< 2 KB` `AGENTS.md` (if absent), and installs `.agents/hooks.json`. |
-| `grepos install-hooks [--badge <BADGE>] [--dir <path>] [--mode vendored\|global\|linked]` | Installs or updates only the `"grepos"` entry in `.agents/hooks.json` (preserving unrelated hooks and existing `AGENTS.md`). |
+| `grepos init [--badge <BADGE>] [--dir <path>] [--mode vendored\|global\|linked]` | Idempotently creates `.mailbox/archive/`, `.mailbox/ARCHITECT.md`, adds `.mailbox/` to `.gitignore`, creates a `< 2 KB` `AGENTS.md` (if absent), and installs `.agents/hooks.json`. |
+| `grepos install-hooks [--badge <BADGE>] [--dir <path>] [--mode vendored\|global\|linked] [--architect]` | Installs or updates only the `"grepos"` entry in `.agents/hooks.json` (and creates missing `.mailbox/ARCHITECT.md`) while preserving unrelated hooks and existing `AGENTS.md`. |
 | `grepos status [--root <dir>] [--dir <path>] [--json]` | Summarizes pending `.task.md` and `.reply.md` files for one workspace or all direct child workspaces under `--root`. Never scans `.mailbox/archive/`. |
-| `grepos hook <session-start\|pre-tool-use\|post-tool-use\|stop> [--badge <BADGE>]` | Executes a single Antigravity hook lifecycle event reading JSON from `stdin` and emitting strict protojson on `stdout`. |
+| `grepos watch --root <dir> [--once] [--debounce <ms>] [--interval <ms>]` | Watches `<root>/*/.mailbox/*.task.md` with SHA-256 dedup and wakes matching Antigravity conversations via `agentapi` -> `agy` -> Toast fallback. |
+| `grepos install-sidecar --root <dir> [--id <id>] [--config-dir <path>]` | Generates `~/.gemini/config/sidecars/grepos-mailbox/sidecar.json` and backs up + merges `enabled: true` into `~/.gemini/config/config.json`. |
+| `grepos sourcetree --root <dir> [--bookmarks <path>] [--folder <name>] [--max-depth <n>]` | Discovers Git repos (depth `<= 3`) and idempotently merges a `grepos` `BookmarkFolderNode` into Sourcetree's `bookmarks.xml` after creating a timestamped `.bak`. |
+| `grepos hook <session-start\|pre-tool-use\|post-tool-use\|stop> [--badge <BADGE>]` | Executes a single Antigravity hook lifecycle event, records `conversationId` in `.mailbox/.state.json`, and emits strict protojson on `stdout`. |
 
 ### Hook Modes (`--mode`)
 - `vendored` *(default)*: Copies the 3 lightweight ESM runtime modules into `.agents/grepos/` and writes a portable, zero-absolute-path `.agents/hooks.json` that works on Windows `cmd /c` and Unix `sh -c` without global installation.

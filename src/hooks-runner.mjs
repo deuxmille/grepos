@@ -11,7 +11,13 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { evaluateToolCall } from "./safety-guard.mjs";
-import { handleReplies, listMailboxItems, pruneArchived, sanitizeBadge } from "./mailbox-core.mjs";
+import {
+  handleReplies,
+  listMailboxItems,
+  pruneArchived,
+  recordConversationId,
+  sanitizeBadge,
+} from "./mailbox-core.mjs";
 
 const MAX_STDIN_BYTES = 512 * 1024;
 
@@ -54,6 +60,20 @@ function resolveWorkspaceDir(payload, explicitDir) {
   return cwd;
 }
 
+function extractConversationId(payload) {
+  const candidates = [
+    payload?.conversationId,
+    payload?.sessionId,
+    payload?.conversation_id,
+    payload?.session_id,
+    process.env.ANTIGRAVITY_CONVERSATION_ID,
+  ];
+  for (const item of candidates) {
+    if (typeof item === "string" && item.trim()) return item.trim();
+  }
+  return "";
+}
+
 /**
  * Pure-ish event dispatcher for Antigravity lifecycle hooks.
  * Exported for deterministic unit testing without spawning subprocesses.
@@ -62,6 +82,11 @@ export function processHookEvent(eventArg, payload = {}, options = {}) {
   const eventName = normalizeEventName(eventArg || payload?.hookEventName);
   const workspaceDir = resolveWorkspaceDir(payload, options.dir);
   const badge = sanitizeBadge(options.badge, workspaceDir);
+  const conversationId = extractConversationId(payload);
+
+  if (conversationId) {
+    recordConversationId(workspaceDir, conversationId);
+  }
 
   if (eventName === "SessionStart") {
     const { pruned } = pruneArchived(workspaceDir);
