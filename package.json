@@ -1,0 +1,40 @@
+{
+  "name": "grepos",
+  "version": "0.1.0",
+  "description": "Zero-dependency asynchronous .mailbox/ workflow CLI and native Antigravity hooks kit for multi-repo Gemini Desktop + Antigravity orchestration.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "grepos": "./bin/grepos.mjs"
+  },
+  "exports": {
+    ".": "./src/mailbox-core.mjs",
+    "./safety-guard": "./src/safety-guard.mjs",
+    "./mailbox-core": "./src/mailbox-core.mjs",
+    "./hooks-runner": "./src/hooks-runner.mjs",
+    "./templates": "./src/templates.mjs",
+    "./status": "./src/status.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "status": "node bin/grepos.mjs status"
+  },
+  "keywords": [
+    "antigravity",
+    "gemini",
+    "hooks",
+    "mailbox",
+    "multi-repo",
+    "cli",
+    "ai-workflow"
+  ]
+}

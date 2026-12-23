@@ -1,0 +1,181 @@
+# grepos
+
+> **Zero-server `.mailbox/` workflow & native Antigravity hooks kit for orchestrating multiple repositories with Gemini Desktop (Connected Folders) + Antigravity IDE / `agy` CLI.**
+>
+> **零服务端 `.mailbox/` 异步文件信箱协议 + Antigravity 原生钩子套件：用 Gemini 桌面端（总脑）+ Antigravity IDE / `agy`（单仓执行官）低成本、合规、高确定性地并行推进多仓库研发。**
+
+- **Zero production dependencies** — pure Node.js 20+ ESM standard library (`node:fs`, `node:crypto`, `node:child_process`, `node:test`).
+- **Native Antigravity `.agents/hooks.json`** — `SessionStart` auto-prune & task check, `PreToolUse` command safety guard, `PostToolUse` + `Stop` SHA-256 deduplicated reply notifications.
+- **Zero-polling human-in-the-loop** — async Windows Toast + alert sound + clipboard auto-copy (`看信：[BADGE] 已完成回单 <file>，请审阅并归档。`).
+- **100% official & ToS-compliant** — built exclusively on documented interfaces; no cookie scraping, no unofficial reverse proxies.
+
+---
+
+## Architecture / 核心架构
+
+**1 Gemini Conversation = 1 Mounted Multi-Repo Root = 1 Top-Level `.mailbox/` per Workspace**
+
+```mermaid
+flowchart LR
+    Brain["Gemini Desktop (Connected Folders)<br/>Cross-Repo Architect / Reviewer"]
+    Task[".mailbox/001_feature.task.md"]
+    Exec["Antigravity IDE / agy CLI<br/>Single-Repo Executor (/rename pinned)"]
+    HookPre["PreToolUse Hook<br/>safety-guard.mjs"]
+    Reply[".mailbox/001_feature.reply.md<br/>(<= 30 lines)"]
+    HookDone["PostToolUse / Stop Hook<br/>mailbox-core.mjs (SHA-256 dedup)"]
+    Notify["Windows Toast + Alert Sound<br/>+ Clipboard: 看信：[BADGE]..."]
+    Archive[".mailbox/archive/<br/>Auto-archived & pruned"]
+
+    Brain -- "1. Dispatch scoped task" --> Task
+    Task -- "2. SessionStart check" --> Exec
+    Exec -- "3. Shell safety gate" --> HookPre
+    Exec -- "4. Write concise receipt" --> Reply
+    Reply -- "5. Auto-archive task + notify once" --> HookDone
+    HookDone --> Notify
+    Notify -- "6. Paste 1-line review trigger" --> Brain
+    Brain -- "7. Archive reply" --> Archive
+    Archive -. "8. Next SessionStart prunes leftovers" .-> Task
+```
+
+Workspace layout under a single connected root (e.g. `C:\grepos\`):
+
+```text
+C:\grepos\
+├── acme-shop\
+│   ├── AGENTS.md                  # < 2 KB routing instructions
+│   ├── .agents\
+│   │   ├── hooks.json             # Antigravity native lifecycle hooks
+│   │   └── grepos\                # Self-contained zero-dep hook runtime
+│   └── .mailbox\                  # Gitignored; top-level active queue only
+│       ├── 001_checkout.task.md
+│       ├── 001_checkout.reply.md
+│       └── archive\               # Never scanned by agents
+└── quant-engine\
+    ├── AGENTS.md
+    ├── .agents\hooks.json
+    └── .mailbox\archive\
+```
+
+---
+
+## Why `grepos`? / 为什么选择 `grepos`？
+
+### 1. Why NOT Multi-Worktree Agent Swarms Burning Quota? / 为什么不用多 Worktree 蜂群烧额度？
+
+| Dimension | Multi-Worktree Agent Swarms | `grepos` `.mailbox/` Workflow |
+| :--- | :--- | :--- |
+| **Token & Quota Cost** | Multiplies full-repo context and polling loops across N parallel agents | **Minimal**: `< 2 KB` `AGENTS.md` + `<= 30`-line receipts + zero polling loops |
+| **Merge Conflict Risk** | Parallel worktrees frequently collide on shared configs, lockfiles, and schemas | **Isolated by repo**: 1 pinned executor per workspace, clean sequential handoffs |
+| **Operational Overhead** | Requires orchestrator daemons, message brokers, or worktree cleanup scripts | **Zero server**: plain Markdown files in `.mailbox/`, readable in any editor |
+| **Auditability** | Ephemeral chat states scattered across transient workers | **Deterministic trail**: every task and `<= 30`-line reply is archived cleanly |
+
+### 2. ToS Compliance vs. Cookie-Scraping / Reverse Proxies / 合规性对比
+
+| Approach | Official Subscription Value (e.g. \$20 Google AI Pro) | Account Risk | Maintenance Burden |
+| :--- | :--- | :--- | :--- |
+| **Unofficial Cookie / Reverse-Proxy Wrappers** | Exploits undocumented web endpoints | **High** (ToS violation, sudden account suspension or CAPTCHA blocks) | Constant breakage when web headers or session cookies rotate |
+| **`grepos` (Gemini Desktop + Antigravity)** | **100% official** native apps + documented `.agents/hooks.json` | **Zero** (no credential extraction, no MITM proxy, no automated browser spoofing) | Pure Node.js standard library; zero third-party npm dependencies |
+
+---
+
+## 3-Minute Quick Start / 3 分钟上手指南
+
+### Prerequisites / 前置条件
+- **Node.js 20+** (`node -v`)
+- **Gemini Desktop** (with Connected Folders pointed at your multi-repo root, e.g. `C:\grepos`)
+- **Antigravity IDE** or **`agy` CLI**
+
+### Step 1: Initialize Your Workspaces / 初始化工作区
+
+Run directly with Node (no install needed) or link globally (`npm link` / `npx`):
+
+```powershell
+# Initialize a new workspace (creates .mailbox/archive/, updates .gitignore,
+# writes <2KB AGENTS.md if absent, and installs .agents/hooks.json)
+node path\to\grepos\bin\grepos.mjs init --badge ACME --dir C:\grepos\acme-shop
+
+# Add hooks to an existing repository without touching its AGENTS.md
+node path\to\grepos\bin\grepos.mjs install-hooks --badge QUANT --dir C:\grepos\quant-engine
+
+# Inspect all workspaces under your connected root at once
+node path\to\grepos\bin\grepos.mjs status --root C:\grepos
+```
+
+### Step 2: Pin Persistent Sessions with `/rename` / 用 `/rename` 钉选常驻会话
+
+Open each repository in Antigravity and immediately name its dedicated conversation so your context stays warm across tasks:
+
+```text
+/rename [ACME] Executor
+/rename [QUANT] Executor
+```
+
+Keep **one** long-lived Gemini Desktop conversation connected to `C:\grepos` as the architect/reviewer, and **one** `/rename`-pinned Antigravity session per repository as its executor.
+
+### Step 3: Run the Zero-Polling Loop / 跑通零轮询闭环
+
+1. **Dispatch (Gemini Desktop)**: Ask Gemini to write `C:\grepos\acme-shop\.mailbox\001_cart_fix.task.md`.
+2. **Execute (Antigravity)**: Tell the `[ACME]` session to execute `.mailbox/001_cart_fix.task.md` and write a `<= 30`-line `.reply.md`.
+3. **Notify Automatically (`PostToolUse` / `Stop` hook)**: The moment `001_cart_fix.reply.md` is written:
+   - `grepos` archives `001_cart_fix.task.md` into `.mailbox/archive/` if still in top-level `.mailbox/`.
+   - SHA-256 deduplication in `.mailbox/.state.json` guarantees each receipt notifies **exactly once**.
+   - On Windows, an async hidden PowerShell worker pops a native **Toast**, plays a subtle alert sound, and copies:
+     ```text
+     看信：[ACME] 已完成回单 001_cart_fix.reply.md，请审阅并归档。
+     ```
+4. **Review & Archive (Gemini Desktop)**: Press `Ctrl+V` + `Enter` in Gemini Desktop. Gemini reads the `<= 30`-line receipt and archives it.
+5. **Auto-Prune (`SessionStart` hook)**: Whenever a new Antigravity session starts, any top-level file whose non-empty copy already exists in `.mailbox/archive/` is automatically cleaned up.
+
+---
+
+## CLI Reference / 命令参考
+
+| Command | Description |
+| :--- | :--- |
+| `grepos init [--badge <BADGE>] [--dir <path>] [--mode vendored\|global\|linked]` | Idempotently creates `.mailbox/archive/`, adds `.mailbox/` to `.gitignore`, creates a `< 2 KB` `AGENTS.md` (if absent), and installs `.agents/hooks.json`. |
+| `grepos install-hooks [--badge <BADGE>] [--dir <path>] [--mode vendored\|global\|linked]` | Installs or updates only the `"grepos"` entry in `.agents/hooks.json` (preserving unrelated hooks and existing `AGENTS.md`). |
+| `grepos status [--root <dir>] [--dir <path>] [--json]` | Summarizes pending `.task.md` and `.reply.md` files for one workspace or all direct child workspaces under `--root`. Never scans `.mailbox/archive/`. |
+| `grepos hook <session-start\|pre-tool-use\|post-tool-use\|stop> [--badge <BADGE>]` | Executes a single Antigravity hook lifecycle event reading JSON from `stdin` and emitting strict protojson on `stdout`. |
+
+### Hook Modes (`--mode`)
+- `vendored` *(default)*: Copies the 3 lightweight ESM runtime modules into `.agents/grepos/` and writes a portable, zero-absolute-path `.agents/hooks.json` that works on Windows `cmd /c` and Unix `sh -c` without global installation.
+- `global`: Invokes `grepos hook ...` from `PATH` (for globally installed `npm i -g grepos`).
+- `linked`: Invokes `node "<path>/src/hooks-runner.mjs"` directly for local development.
+
+---
+
+## Antigravity Hooks & Safety Guard / 钩子与安全拦截
+
+| Lifecycle Event | Handler Action | Protojson Output |
+| :--- | :--- | :--- |
+| `SessionStart` | Runs `pruneArchived()` and injects a compact reminder only when pending `.task.md` / `.reply.md` items exist | `{}` or `{ "injectSteps": [{ "systemMessage": { "systemMessage": "..." } }] }` |
+| `PreToolUse` | Validates shell commands (`run_command`, `*run_checks*`, `*apply_edits*` `verify`) via `safety-guard.mjs` | `{ "decision": "allow" }` or `{ "decision": "deny", "reason": "..." }` (exit `0`) |
+| `PostToolUse` | Runs `handleReplies()` (SHA-256 dedup + task auto-archive + async Toast/clipboard) | `{}` |
+| `Stop` | Final sweep via `handleReplies()` so replies written via any tool are never missed | `{ "decision": "" }` |
+
+### What `safety-guard.mjs` Blocks vs. Allows
+- **Hard-blocked (`decision: "deny"`)**:
+  - Bulk process kills by name: `taskkill /IM`, `Stop-Process -Name`, `Get-Process | Stop-Process`, `pkill`, `killall`, `wmic process ... terminate/delete`, and any command targeting `UserOOBEBroker`.
+  - System power/session disruption: `Restart-Computer`, `Stop-Computer`, `shutdown`, `logoff`.
+  - Windows global proxy tampering: `netsh winhttp set/reset/import proxy`, registry writes (`reg add/delete`, `Set-ItemProperty`, `New-ItemProperty`, `Remove-ItemProperty`, `.NET Registry.SetValue`) targeting `ProxyServer`, `ProxyEnable`, or `AutoConfigURL`.
+  - Nested wrapper bypasses (`powershell -Command`, `powershell -EncodedCommand`, `cmd /c`, `bash -c`, `echo ... | bash`).
+- **Allowed (`decision: "allow"`)**:
+  - Single-PID kills (`taskkill /PID 12345 /F`, `Stop-Process -Id 12345`, `kill -9 12345`).
+  - Read-only diagnostics (`netsh winhttp show proxy`, `reg query ... /v ProxyServer`, `Get-ItemProperty ... -Name ProxyEnable`).
+  - Normal VCS & search commands (`git commit -m "..."`, `rg`, `grep`).
+
+---
+
+## Development & Tests / 开发与测试
+
+```powershell
+# Run the full zero-dependency unit & integration test suite
+node --test tests/grepos.test.mjs
+
+# Or via npm
+npm test
+```
+
+## License
+
+[MIT](./LICENSE)
