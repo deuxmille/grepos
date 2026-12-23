@@ -49,14 +49,61 @@ export function formatReviewCommand(badge, replyFileName) {
 }
 
 export const GMAIL_SENT_MARKER_RE = /^Gmail\s*:\s*SENT\b/im;
-const REPLY_STATUS_RE = /Status\s*:\s*(DONE|BLOCKED|NEEDS_HUMAN|[A-Za-z0-9_-]+)/i;
+export const DEFAULT_MAX_STOP_REPLY_REMINDERS = 2;
+export const DEFAULT_STALL_IDLE_GRACE_MS = 60000;
+export const DEFAULT_STALL_TIMEOUT_MS = 180000;
+export const NO_BARE_STOP_RULE =
+  "【禁裸停铁律】禁止在聊天框中仅汇报阶段进度、要求用户输入“继续”而零回执停机；" +
+  "任务跨度大时须一气呵成跑通全部步骤并按规范产出 <=30 行 .reply.md（Status: DONE）与归档 .task.md；" +
+  "仅在确遇不可绕过的人工门禁（登录/扫码/CAPTCHA/KYC/付款/审批）时，立即如实落盘 Status: BLOCKED 回执并列清门禁项。";
+
+const REPLY_STATUS_HEADER_LINE_RE =
+  /^\s*(?:[-*]\s*)?(?:\*\*Status:\*\*|\*\*Status\*\*\s*:|Status\s*:)\s*(.+?)\s*$/i;
+const REPLY_STATUS_VALUE_RE =
+  /^(?:\*\*)?(?:`([A-Za-z0-9_-]+)`|([A-Za-z0-9_-]+))(?:\*\*)?(?:$|\s|[—–\-:(,.)（，；：、])/;
+const FENCE_LINE_RE = /^\s*(?:```|~~~)/;
+
+/**
+ * Parse the first line-anchored `Status: <VALUE>` header line from a reply file.
+ * - Ignores fenced code blocks (``` / ~~~).
+ * - Ignores mid-line prose mentions and inline-code documentation strings such as
+ *   `` `Status: BLOCKED|NEEDS_HUMAN` `` or placeholder patterns like `DONE|BLOCKED`.
+ */
+export function parseReplyStatusHeader(content) {
+  const lines = String(content || "").split(/\r?\n/);
+  let inFence = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (FENCE_LINE_RE.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+
+    const lineMatch = REPLY_STATUS_HEADER_LINE_RE.exec(line);
+    if (!lineMatch) continue;
+
+    const rawValue = lineMatch[1].trim();
+    const valMatch = REPLY_STATUS_VALUE_RE.exec(rawValue);
+    if (!valMatch) continue;
+
+    const token = (valMatch[1] || valMatch[2] || "").trim().toUpperCase();
+    if (!token) continue;
+
+    return {
+      status: token,
+      raw: `Status: ${token}`,
+      line: i + 1,
+    };
+  }
+  return null;
+}
 
 export function extractReplyStatus(content) {
-  const m = REPLY_STATUS_RE.exec(String(content || ""));
-  if (!m || !m[1]) return "DONE";
-  const upper = m[1].toUpperCase();
-  if (upper === "BLOCKED" || upper === "NEEDS_HUMAN") return "BLOCKED";
-  return upper;
+  const parsed = parseReplyStatusHeader(content);
+  if (!parsed) return "DONE";
+  if (parsed.status === "BLOCKED" || parsed.status === "NEEDS_HUMAN") return "BLOCKED";
+  return parsed.status;
 }
 
 export function formatGmailReplySubject(badge, replyFileName, status = "DONE") {
@@ -98,14 +145,15 @@ export function formatWakeupCommand(taskFilePath, replyFilePath, options = {}) {
   const replyPath = path.resolve(String(replyFilePath || ""));
   const gmailFallback = options.gmailFallback !== false;
   if (!gmailFallback) {
-    return `请严格阅读并执行 ${taskPath}，完成后写入 <=30 行 ${replyPath} 并归档任务单。`;
+    return `请严格阅读并执行 ${taskPath}，完成后写入 <=30 行 ${replyPath} 并归档任务单。${NO_BARE_STOP_RULE}`;
   }
   const inferredWs = path.dirname(path.dirname(taskPath));
   const badge = sanitizeBadge(options.badge || readWorkspaceBadge(inferredWs), inferredWs);
   const replyName = path.basename(replyPath);
   return (
     `请严格阅读并执行 ${taskPath}，完成后写入 <=30 行 ${replyPath}（含 Status: DONE|BLOCKED 与 Gmail: SENT）并归档任务单；` +
-    `并用内置 Gmail 工具将回执全文以纯文本发给自己邮箱，标题严格为 [GREPOS-REPLY] [${badge}] ${replyName} | Status=<DONE|BLOCKED>。`
+    `并用内置 Gmail 工具将回执全文以纯文本发给自己邮箱，标题严格为 [GREPOS-REPLY] [${badge}] ${replyName} | Status=<DONE|BLOCKED>。` +
+    NO_BARE_STOP_RULE
   );
 }
 
@@ -116,6 +164,49 @@ export function buildGmailReminderInstruction({ replyFile, subject }) {
     `Before finishing this turn: (1) use your built-in Gmail tool to send the full <=30-line text of .mailbox/${cleanFile} ` +
     `as a plain-text self-to-self email to the authenticated user's own Gmail address with exact subject "${subject}"; ` +
     `(2) append a line "Gmail: SENT" to .mailbox/${cleanFile}.`
+  );
+}
+
+export function buildNoBareStopInstruction({
+  taskFile,
+  replyFile,
+  badge,
+  attempt = 1,
+  maxAttempts = DEFAULT_MAX_STOP_REPLY_REMINDERS,
+  gmailFallback = true,
+}) {
+  const cleanTask = path.basename(String(taskFile || "").trim());
+  const cleanReply = path.basename(String(replyFile || "").trim());
+  const cleanBadge = sanitizeBadge(badge);
+  const gmailPart = gmailFallback
+    ? `、附带 Gmail: SENT 并用内置 Gmail 工具发送纯文本自发邮件（标题严格为 [GREPOS-REPLY] [${cleanBadge}] ${cleanReply} | Status=<DONE|BLOCKED>）`
+    : "";
+  return (
+    `[grepos no-bare-stop ${attempt}/${maxAttempts}] 检测到顶层未完结任务单 .mailbox/${cleanTask} 尚未产出对应回执 .mailbox/${cleanReply}。` +
+    `严禁在聊天框汇报进度或输出“回复继续”后零回执裸停！` +
+    `请立即继续完成剩余全部步骤，落盘 <=30 行 .mailbox/${cleanReply}（含 Status: DONE）${gmailPart}并将 .mailbox/${cleanTask} 归档至 .mailbox/archive/；` +
+    `仅在确遇不可绕过的人工门禁（登录/扫码/CAPTCHA/KYC/付款/审批）时，立即如实落盘 Status: BLOCKED 回执并列清门禁项。`
+  );
+}
+
+export function buildStallNudgePrompt({
+  taskFilePath,
+  replyFilePath,
+  badge,
+  nudgeAttempt = 1,
+  gmailFallback = true,
+}) {
+  const taskPath = path.resolve(String(taskFilePath || ""));
+  const replyPath = path.resolve(String(replyFilePath || ""));
+  const replyName = path.basename(replyPath);
+  const cleanBadge = sanitizeBadge(badge);
+  const gmailPart = gmailFallback
+    ? `（含 Status: DONE|BLOCKED 与 Gmail: SENT）并用内置 Gmail 工具以纯文本发给自己邮箱，标题严格为 [GREPOS-REPLY] [${cleanBadge}] ${replyName} | Status=<DONE|BLOCKED>`
+    : "（含 Status: DONE|BLOCKED）";
+  return (
+    `[grepos stall-recovery #${nudgeAttempt}] 检测到已投递任务 ${taskPath} 对应会话已停滞且尚未生成回执 ${replyPath}。` +
+    `请基于当前仓库进度立即继续完成剩余步骤，落盘 <=30 行 ${replyPath}${gmailPart}并归档任务单；` +
+    `如确遇不可绕过的人工门禁，请立即落盘 Status: BLOCKED 回执。${NO_BARE_STOP_RULE}`
   );
 }
 
@@ -236,6 +327,8 @@ function defaultState() {
     notifiedReplies: {},
     dispatchedTasks: {},
     gmailRemindedReplies: {},
+    stopReplyReminders: {},
+    stalledTasks: {},
     circuit: {
       status: "CLOSED",
       reason: "",
@@ -276,6 +369,18 @@ function loadStateFromFile(stateFile) {
             typeof parsed.gmailRemindedReplies === "object" &&
             !Array.isArray(parsed.gmailRemindedReplies)
               ? { ...parsed.gmailRemindedReplies }
+              : {},
+          stopReplyReminders:
+            parsed.stopReplyReminders &&
+            typeof parsed.stopReplyReminders === "object" &&
+            !Array.isArray(parsed.stopReplyReminders)
+              ? { ...parsed.stopReplyReminders }
+              : {},
+          stalledTasks:
+            parsed.stalledTasks &&
+            typeof parsed.stalledTasks === "object" &&
+            !Array.isArray(parsed.stalledTasks)
+              ? { ...parsed.stalledTasks }
               : {},
           circuit:
             parsed.circuit && typeof parsed.circuit === "object" && !Array.isArray(parsed.circuit)
@@ -347,7 +452,7 @@ function parseNonNegativeInt(val, fallback) {
 
 /**
  * Read optional `.mailbox/config.json` for a workspace.
- * - Missing file -> defaults `{ wakeupMode: "auto", gmailFallback: true, minCooldownMs: 3000 }`.
+ * - Missing file -> defaults `{ wakeupMode: "auto", gmailFallback: true, minCooldownMs: 3000, maxStopReplyReminders: 2, stallIdleGraceMs: 60000, stallTimeoutMs: 180000 }`.
  * - Existing file that fails JSON parsing or is not a plain object -> Fail-Closed `{ wakeupMode: "notify", gmailFallback: true }`.
  */
 export function readMailboxConfig(workspaceDir) {
@@ -360,6 +465,9 @@ export function readMailboxConfig(workspaceDir) {
     sessionName: "",
     model: "",
     minCooldownMs: 3000,
+    maxStopReplyReminders: DEFAULT_MAX_STOP_REPLY_REMINDERS,
+    stallIdleGraceMs: DEFAULT_STALL_IDLE_GRACE_MS,
+    stallTimeoutMs: DEFAULT_STALL_TIMEOUT_MS,
   };
   const failClosed = {
     ...defaults,
@@ -378,6 +486,12 @@ export function readMailboxConfig(workspaceDir) {
       sessionName: typeof parsed.sessionName === "string" ? parsed.sessionName.trim() : "",
       model: typeof parsed.model === "string" ? parsed.model.trim() : "",
       minCooldownMs: parseNonNegativeInt(parsed.minCooldownMs, defaults.minCooldownMs),
+      maxStopReplyReminders: parseNonNegativeInt(
+        parsed.maxStopReplyReminders,
+        defaults.maxStopReplyReminders,
+      ),
+      stallIdleGraceMs: parseNonNegativeInt(parsed.stallIdleGraceMs, defaults.stallIdleGraceMs),
+      stallTimeoutMs: parseNonNegativeInt(parsed.stallTimeoutMs, defaults.stallTimeoutMs),
     };
   } catch {
     return failClosed;
@@ -671,6 +785,78 @@ export async function resolveConversationId(workspaceDir, options = {}) {
   }
 
   return null;
+}
+
+/**
+ * Read-only lookup of an Antigravity conversation's live run status
+ * (`CASCADE_RUN_STATUS_RUNNING` | `CASCADE_RUN_STATUS_IDLE` | `""`)
+ * from local `conversation_summaries.db`.
+ */
+export async function readConversationRunStatus(conversationId, options = {}) {
+  const cleanId = String(conversationId || "").trim();
+  if (!cleanId) {
+    return { status: "", notFullyIdle: false, lastModifiedTime: "", source: "" };
+  }
+
+  const geminiDir = path.resolve(
+    options.geminiDir || process.env.GEMINI_HOME || path.join(os.homedir(), ".gemini"),
+  );
+  const appDataDirs = candidateAppDataDirs(geminiDir, options.appDataDirs);
+
+  let DatabaseSync = null;
+  try {
+    const mod = await import("node:sqlite");
+    DatabaseSync = mod.DatabaseSync;
+  } catch {
+    DatabaseSync = null;
+  }
+
+  if (DatabaseSync) {
+    for (const appDataDir of appDataDirs) {
+      const dbPath = path.join(appDataDir, "conversation_summaries.db");
+      if (!fs.existsSync(dbPath)) continue;
+      let db;
+      try {
+        db = new DatabaseSync(dbPath, { open: true, readOnly: true });
+        let row = null;
+        try {
+          row = db
+            .prepare(
+              "SELECT status, not_fully_idle, last_modified_time FROM conversation_summaries WHERE conversation_id = ? LIMIT 1",
+            )
+            .get(cleanId);
+        } catch {
+          try {
+            row = db
+              .prepare(
+                "SELECT status, last_modified_time FROM conversation_summaries WHERE conversation_id = ? LIMIT 1",
+              )
+              .get(cleanId);
+          } catch {
+            row = null;
+          }
+        }
+        if (row && typeof row.status === "string" && row.status.trim()) {
+          return {
+            status: row.status.trim().toUpperCase(),
+            notFullyIdle: Boolean(row.not_fully_idle),
+            lastModifiedTime: String(row.last_modified_time || ""),
+            source: "gemini-sqlite",
+          };
+        }
+      } catch {
+        // skip locked or incompatible DB cleanly
+      } finally {
+        try {
+          if (db) db.close();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  return { status: "", notFullyIdle: false, lastModifiedTime: "", source: "" };
 }
 
 export function sha256File(filePath) {
@@ -987,4 +1173,133 @@ export function claimGmailReminderOnce(workspaceDir, replyFile, sha256) {
   state.gmailRemindedReplies[cleanFile] = String(sha256 || "");
   saveStateToFile(stateFile, state);
   return state.gmailRemindedReplies;
+}
+
+/**
+ * Find top-level `.mailbox/<stem>.task.md` files that have NO matching top-level
+ * `<stem>.reply.md` (never scans `.mailbox/archive/`). Also prunes stale entries
+ * from `state.stopReplyReminders` for tasks that are completed/archived/changed.
+ */
+export function findUnrepliedTasks(workspaceDir) {
+  const { mailboxDir, stateFile } = getMailboxPaths(workspaceDir);
+  const { exists, tasks, replies } = listMailboxItems(workspaceDir);
+  if (!exists) return [];
+
+  const replySet = new Set(replies);
+  const state = loadStateFromFile(stateFile);
+  const activeKeys = new Set();
+  const unreplied = [];
+
+  for (const taskFile of tasks) {
+    const stem = taskFile.slice(0, -".task.md".length);
+    const replyFile = `${stem}.reply.md`;
+    if (replySet.has(replyFile)) continue;
+
+    const fullPath = path.join(mailboxDir, taskFile);
+    let stat;
+    let digest;
+    try {
+      stat = fs.statSync(fullPath);
+      if (!stat.isFile() || stat.size === 0) continue;
+      digest = sha256File(fullPath);
+    } catch {
+      continue;
+    }
+
+    const key = `${taskFile}:${digest}`;
+    activeKeys.add(key);
+    const prev = state.stopReplyReminders[key];
+    const count =
+      typeof prev === "number"
+        ? Math.max(0, Math.trunc(prev))
+        : Number.isFinite(Number(prev?.count))
+          ? Math.max(0, Math.trunc(Number(prev.count)))
+          : 0;
+    const exhausted = Boolean(prev && typeof prev === "object" && prev.exhausted);
+
+    unreplied.push({
+      file: taskFile,
+      stem,
+      replyFile,
+      fullPath,
+      sha256: digest,
+      key,
+      count,
+      exhausted,
+      mtimeMs: stat.mtimeMs,
+    });
+  }
+
+  let stateDirty = false;
+  for (const existingKey of Object.keys(state.stopReplyReminders)) {
+    if (!activeKeys.has(existingKey)) {
+      delete state.stopReplyReminders[existingKey];
+      stateDirty = true;
+    }
+  }
+  if (stateDirty) {
+    saveStateToFile(stateFile, state);
+  }
+
+  return unreplied;
+}
+
+/**
+ * Persist bounded `Stop` hook anti-bare-stop reminder counter into `.mailbox/.state.json`
+ * (`stopReplyReminders["<taskFile>:<sha256>"]`) BEFORE returning a continuation decision.
+ */
+export function recordStopReplyReminder(
+  workspaceDir,
+  {
+    taskFile,
+    sha256,
+    maxReminders = DEFAULT_MAX_STOP_REPLY_REMINDERS,
+    exhaust = false,
+    nowMs = Date.now(),
+  },
+) {
+  const { stateFile } = getMailboxPaths(workspaceDir);
+  const state = loadStateFromFile(stateFile);
+  const cleanTask = path.basename(String(taskFile || "").trim());
+  const cleanSha = String(sha256 || "").trim();
+  const key = `${cleanTask}:${cleanSha}`;
+  const prev =
+    state.stopReplyReminders[key] && typeof state.stopReplyReminders[key] === "object"
+      ? state.stopReplyReminders[key]
+      : {};
+  const prevCount =
+    typeof state.stopReplyReminders[key] === "number"
+      ? Math.max(0, Math.trunc(state.stopReplyReminders[key]))
+      : Number.isFinite(Number(prev.count))
+        ? Math.max(0, Math.trunc(Number(prev.count)))
+        : 0;
+  const iso = new Date(nowMs).toISOString();
+
+  if (exhaust) {
+    state.stopReplyReminders[key] = {
+      taskFile: cleanTask,
+      sha256: cleanSha,
+      count: prevCount,
+      max: maxReminders,
+      exhausted: true,
+      firstRemindedAt: prev.firstRemindedAt || iso,
+      lastRemindedAt: prev.lastRemindedAt || iso,
+      exhaustedAt: prev.exhaustedAt || iso,
+    };
+  } else {
+    const nextCount = prevCount + 1;
+    state.stopReplyReminders[key] = {
+      taskFile: cleanTask,
+      sha256: cleanSha,
+      count: nextCount,
+      max: maxReminders,
+      exhausted: false,
+      firstRemindedAt: prev.firstRemindedAt || iso,
+      lastRemindedAt: iso,
+      exhaustedAt: "",
+    };
+  }
+
+  saveStateToFile(stateFile, state);
+  return state.stopReplyReminders[key];
 }

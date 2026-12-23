@@ -47,6 +47,7 @@ export function buildAgentsTemplate(badge) {
 
 ## 3. Asynchronous Mailbox Protocol (\`.mailbox/\`)
 - Read **only** the assigned \`.mailbox/NNN_<slug>.task.md\`. **Never** scan \`.mailbox/archive/\`.
+- **No Bare Stop**: Never stop mid-task after reporting progress or asking the user to reply "continue" without writing \`.reply.md\`; finish end-to-end with \`Status: DONE\`, or write \`Status: BLOCKED\` immediately on genuine human gates (login/QR/CAPTCHA/KYC/payment/approval).
 - Write a concise \`<= 30\`-line \`.mailbox/NNN_<slug>.reply.md\` containing \`Status: DONE | BLOCKED\`, \`Gmail: SENT\`, changed files, verified test results, and open questions.
 - Send the \`<= 30\`-line reply body as a plain-text self-email via your built-in Gmail tool with exact subject \`[GREPOS-REPLY] [${label}] <replyFile> | Status=<DONE|BLOCKED>\`.
 - Move the consumed \`.task.md\` into \`.mailbox/archive/\`.

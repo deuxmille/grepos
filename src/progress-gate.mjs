@@ -16,13 +16,22 @@ import {
   getMailboxPaths,
   listMailboxItems,
   loadMailboxState,
+  parseReplyStatusHeader,
   readMailboxConfig,
   sanitizeBadge,
   saveMailboxState,
 } from "./mailbox-core.mjs";
 
 const MAX_HISTORY_ENTRIES = 50;
-const BLOCKED_STATUS_RE = /Status\s*:\s*(?:BLOCKED|NEEDS_HUMAN)\b/i;
+
+function isBlockedStatusHeader(text) {
+  const parsed = parseReplyStatusHeader(text);
+  if (!parsed) return null;
+  if (parsed.status === "BLOCKED" || parsed.status === "NEEDS_HUMAN") {
+    return parsed;
+  }
+  return null;
+}
 
 export function defaultCircuitState() {
   return {
@@ -160,9 +169,9 @@ export function findBlockedReply(workspaceDir, resetAtMs = 0) {
     if (resetAtMs > 0 && item.mtimeMs <= resetAtMs) continue;
     try {
       const text = fs.readFileSync(item.full, "utf8");
-      const m = BLOCKED_STATUS_RE.exec(text);
-      if (m) {
-        return { file: item.file, match: m[0], mtimeMs: item.mtimeMs };
+      const blocked = isBlockedStatusHeader(text);
+      if (blocked) {
+        return { file: item.file, match: blocked.raw, status: blocked.status, mtimeMs: item.mtimeMs };
       }
     } catch {
       // skip unreadable file
@@ -292,9 +301,12 @@ export function evaluateProgressGate(workspaceDir, taskFile, options = {}) {
     };
   }
 
-  // 1. Blocked / Needs-Human reply check
-  if (typeof options.replyText === "string" && BLOCKED_STATUS_RE.test(options.replyText)) {
-    return trip("BLOCKED_REPLY", `Latest reply signaled ${BLOCKED_STATUS_RE.exec(options.replyText)[0]}`);
+  // 1. Blocked / Needs-Human reply check (strictly line-anchored header outside code fences)
+  if (typeof options.replyText === "string") {
+    const blockedInline = isBlockedStatusHeader(options.replyText);
+    if (blockedInline) {
+      return trip("BLOCKED_REPLY", `Latest reply signaled ${blockedInline.raw}`);
+    }
   }
   const blockedReply = findBlockedReply(workspaceDir, circuit.resetAtMs);
   if (blockedReply) {

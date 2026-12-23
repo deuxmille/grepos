@@ -11,25 +11,36 @@ import {
   buildWindowsNotificationScript,
   escapePowerShellSingleQuoted,
   escapeXml,
+  extractReplyStatus,
   findConversationInGeminiStore,
   formatReviewCommand,
   formatWakeupCommand,
   handleReplies,
   loadMailboxState,
   normalizeWakeupMode,
+  parseReplyStatusHeader,
   pruneArchived,
+  readConversationRunStatus,
   readMailboxConfig,
   recordConversationId,
   resolveConversationId,
+  sha256File,
 } from "../src/mailbox-core.mjs";
 import { processHookEvent } from "../src/hooks-runner.mjs";
 import { buildAgentsTemplate, buildArchitectTemplate, ensureArchitectDoc, initWorkspace, installHooks } from "../src/templates.mjs";
 import { formatStatusTable, scanStatus } from "../src/status.mjs";
-import { dispatchTaskWakeup, processWorkspaceReplyBackfill, scanAndDispatchOnce, startMailboxWatcher } from "../src/watcher.mjs";
+import {
+  dispatchTaskWakeup,
+  processWorkspaceReplyBackfill,
+  processWorkspaceStalledTasks,
+  scanAndDispatchOnce,
+  startMailboxWatcher,
+} from "../src/watcher.mjs";
 import { installSidecar } from "../src/sidecar.mjs";
 import { discoverGitRepos, mergeBookmarksXml, syncSourcetreeBookmarks } from "../src/sourcetree.mjs";
 import {
   evaluateProgressGate,
+  findBlockedReply,
   getCircuitStatus,
   recordProgressDispatch,
   resetCircuit,
@@ -1243,6 +1254,320 @@ test("dual-end [BADGE] ARCHITECT.md template and title-aware conversationId rank
     assert.equal(bySession?.conversationId, "conv-session-match");
   } finally {
     rmDirSafe(tmp);
+  }
+});
+
+test("Stop hook anti-bare-stop guard enforces bounded 2-reminder cap, releases safely, stops once .reply.md exists, and wakeup/SessionStart inject no-bare-stop rule", () => {
+  const dir = makeTempDir("grepos-no-bare-stop-");
+  try {
+    initWorkspace(dir, { badge: "ACME" });
+    const mb = path.join(dir, ".mailbox");
+    const taskFile = "007_multi_step.task.md";
+    const replyFile = "007_multi_step.reply.md";
+    const taskPath = path.join(mb, taskFile);
+    const replyPath = path.join(mb, replyFile);
+    fs.writeFileSync(taskPath, "# Task 007\nComplete all steps\n", "utf8");
+    const sha = sha256File(taskPath);
+    const stateKey = `${taskFile}:${sha}`;
+
+    // 1. formatWakeupCommand, SessionStart, and AGENTS.md all carry the no-bare-stop rule
+    const wakeCmd = formatWakeupCommand(taskPath, replyPath, { badge: "ACME" });
+    assert.match(wakeCmd, /禁裸停铁律/);
+    assert.match(wakeCmd, /零回执停机/);
+    assert.match(formatWakeupCommand(taskPath, replyPath, { badge: "ACME", gmailFallback: false }), /禁裸停铁律/);
+
+    const startRes = processHookEvent("SessionStart", { cwd: dir }, { badge: "ACME" });
+    assert.match(startRes.injectSteps[0].systemMessage.systemMessage, /禁裸停铁律/);
+
+    const agents = buildAgentsTemplate("ACME");
+    assert.ok(Buffer.byteLength(agents, "utf8") < 2048, "AGENTS.md must remain under 2KB");
+    assert.match(agents, /No Bare Stop/);
+
+    // 2. Abnormal termination (USER_CANCELED) never blocks or increments reminders
+    const canceled = processHookEvent(
+      "Stop",
+      { cwd: dir, terminationReason: "USER_CANCELED" },
+      { badge: "ACME", disableNotifications: true },
+    );
+    assert.deepEqual(canceled, { decision: "" });
+    assert.equal(loadMailboxState(dir).stopReplyReminders[stateKey], undefined);
+
+    // 3. 1st bare Stop -> decision="continue", count=1, exhausted=false
+    const stop1 = processHookEvent(
+      "Stop",
+      { cwd: dir, terminationReason: "NO_TOOL_CALL" },
+      { badge: "ACME", disableNotifications: true, nowMs: 10000 },
+    );
+    assert.equal(stop1.decision, "continue");
+    assert.match(stop1.reason, /\[grepos no-bare-stop 1\/2\]/);
+    assert.match(stop1.reason, /零回执裸停/);
+    assert.match(stop1.reason, /007_multi_step\.reply\.md/);
+    const st1 = loadMailboxState(dir).stopReplyReminders[stateKey];
+    assert.equal(st1.count, 1);
+    assert.equal(st1.exhausted, false);
+
+    // 4. 2nd bare Stop (even with continuationActive=true from Antigravity) -> decision="continue", count=2
+    const stop2 = processHookEvent(
+      "Stop",
+      { cwd: dir, terminationReason: "NO_TOOL_CALL", continuationActive: true },
+      { badge: "ACME", disableNotifications: true, nowMs: 20000 },
+    );
+    assert.equal(stop2.decision, "continue");
+    assert.match(stop2.reason, /\[grepos no-bare-stop 2\/2\]/);
+    const st2 = loadMailboxState(dir).stopReplyReminders[stateKey];
+    assert.equal(st2.count, 2);
+    assert.equal(st2.exhausted, false);
+
+    // 5. 3rd bare Stop -> cap reached -> marks exhausted=true and releases {"decision":""} to prevent infinite loops
+    const stop3 = processHookEvent(
+      "Stop",
+      { cwd: dir, terminationReason: "NO_TOOL_CALL", continuationActive: true },
+      { badge: "ACME", disableNotifications: true, nowMs: 30000 },
+    );
+    assert.deepEqual(stop3, { decision: "" });
+    const st3 = loadMailboxState(dir).stopReplyReminders[stateKey];
+    assert.equal(st3.count, 2);
+    assert.equal(st3.exhausted, true);
+    assert.ok(st3.exhaustedAt);
+
+    // 6. Once matching .reply.md (with Gmail: SENT) exists, Stop archives the task, prunes state, and never blocks
+    fs.writeFileSync(replyPath, "# Reply 007\n\nStatus: DONE\nGmail: SENT\n", "utf8");
+    const stopAfterReply = processHookEvent(
+      "Stop",
+      { cwd: dir, terminationReason: "NO_TOOL_CALL" },
+      { badge: "ACME", disableNotifications: true, nowMs: 40000 },
+    );
+    assert.deepEqual(stopAfterReply, { decision: "" });
+    assert.equal(fs.existsSync(taskPath), false);
+    assert.equal(fs.existsSync(path.join(mb, "archive", taskFile)), true);
+    assert.equal(loadMailboxState(dir).stopReplyReminders[stateKey], undefined);
+  } finally {
+    rmDirSafe(dir);
+  }
+});
+
+test("Sidecar stalled-task fallback skips RUNNING sessions, nudges on forward progress, and fires one-time TASK_STALLED Toast on NO_PROGRESS or Stop exhaustion", async () => {
+  const tmp = makeTempDir("grepos-stalled-");
+  try {
+    // 1. Verify readConversationRunStatus against temporary SQLite DB
+    const fakeGemini = path.join(tmp, "gemini");
+    const appData = path.join(fakeGemini, "antigravity");
+    fs.mkdirSync(appData, { recursive: true });
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(path.join(appData, "conversation_summaries.db"));
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id text PRIMARY KEY,
+        status text NOT NULL DEFAULT "",
+        not_fully_idle integer NOT NULL DEFAULT 0,
+        last_modified_time text NOT NULL DEFAULT ""
+      );
+    `);
+    db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?)").run(
+      "conv-running",
+      "CASCADE_RUN_STATUS_RUNNING",
+      0,
+      "2026-12-24 01:00:00+00:00",
+    );
+    db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?)").run(
+      "conv-idle",
+      "CASCADE_RUN_STATUS_IDLE",
+      0,
+      "2026-12-24 01:00:00+00:00",
+    );
+    db.close();
+
+    assert.equal((await readConversationRunStatus("conv-running", { geminiDir: fakeGemini })).status, "CASCADE_RUN_STATUS_RUNNING");
+    assert.equal((await readConversationRunStatus("conv-idle", { geminiDir: fakeGemini })).status, "CASCADE_RUN_STATUS_IDLE");
+
+    // 2. Set up workspace and dispatch a task at t=1000 with snapshot A
+    const ws = path.join(tmp, "acme-shop");
+    initWorkspace(ws, { badge: "ACME" });
+    recordConversationId(ws, "conv-acme-stall");
+    const taskFile = "008_pipeline.task.md";
+    const taskPath = path.join(ws, ".mailbox", taskFile);
+    fs.writeFileSync(taskPath, "# Task 008\nRun full pipeline\n", "utf8");
+
+    const snapA = { isGitRepo: true, headCommit: "commit_A", shortHead: "c_A", workingTreeHash: "tree_A", clean: false };
+    const snapB = { isGitRepo: true, headCommit: "commit_B", shortHead: "c_B", workingTreeHash: "tree_B", clean: false };
+
+    const nudges = [];
+    const toasts = [];
+    const dispatchFn = async (info) => {
+      nudges.push(info);
+      return { ok: true, method: "mock-agentapi", conversationId: info.conversationId };
+    };
+    const notifyFn = (evt) => toasts.push(evt);
+
+    // Simulate initial Sidecar dispatch at t=1000 with snapA
+    recordProgressDispatch(ws, { taskFile, snapshot: snapA, nowMs: 1000 });
+    const initState = loadMailboxState(ws);
+    initState.dispatchedTasks[taskFile] = {
+      sha256: sha256File(taskPath),
+      dispatchedAt: new Date(1000).toISOString(),
+      conversationId: "conv-acme-stall",
+      method: "agentapi-as-user",
+    };
+    fs.writeFileSync(path.join(ws, ".mailbox", ".state.json"), JSON.stringify(initState, null, 2), "utf8");
+
+    // 2a. Actively RUNNING conversation must NEVER be nudged or alerted even after idle grace
+    const runCheck = await processWorkspaceStalledTasks(ws, {
+      nowMs: 100000,
+      stallIdleGraceMs: 60000,
+      snapshot: snapA,
+      getConversationStatusFn: async () => "CASCADE_RUN_STATUS_RUNNING",
+      dispatchFn,
+      notifyFn,
+    });
+    assert.equal(runCheck.nudged.length, 0);
+    assert.equal(runCheck.stalled.length, 0);
+    assert.equal(runCheck.skipped[0]?.reason, "conversation-running");
+    assert.equal(toasts.length, 0);
+
+    // 2b. IDLE past grace WITH forward progress (snapA -> snapB) -> safe continuation nudge
+    const nudgeCheck = await processWorkspaceStalledTasks(ws, {
+      nowMs: 70000,
+      stallIdleGraceMs: 60000,
+      snapshot: snapB,
+      getConversationStatusFn: async () => "CASCADE_RUN_STATUS_IDLE",
+      dispatchFn,
+      notifyFn,
+    });
+    assert.equal(nudgeCheck.nudged.length, 1);
+    assert.equal(nudgeCheck.stalled.length, 0);
+    assert.equal(nudges.length, 1);
+    assert.match(nudges[0].prompt, /\[grepos stall-recovery #1\]/);
+    assert.match(nudges[0].prompt, /禁裸停铁律/);
+    assert.equal(toasts.length, 0);
+
+    // 2c. IDLE again past grace with NO further progress (stuck on snapB) -> ProgressGate NO_PROGRESS + ONE TASK_STALLED Toast
+    const noProgCheck = await processWorkspaceStalledTasks(ws, {
+      nowMs: 140000,
+      stallIdleGraceMs: 60000,
+      snapshot: snapB,
+      getConversationStatusFn: async () => "CASCADE_RUN_STATUS_IDLE",
+      dispatchFn,
+      notifyFn,
+    });
+    assert.equal(noProgCheck.nudged.length, 0);
+    assert.equal(noProgCheck.stalled.length, 1);
+    assert.equal(getCircuitStatus(ws).circuit.status, "OPEN");
+    assert.equal(toasts.length, 1);
+    assert.equal(toasts[0].title, "[ACME] TASK_STALLED (no reply)");
+
+    // 2d. Subsequent sweep does NOT re-spam TASK_STALLED Toast
+    const repeatCheck = await processWorkspaceStalledTasks(ws, {
+      nowMs: 220000,
+      stallIdleGraceMs: 60000,
+      snapshot: snapB,
+      getConversationStatusFn: async () => "CASCADE_RUN_STATUS_IDLE",
+      dispatchFn,
+      notifyFn,
+    });
+    assert.equal(repeatCheck.stalled.length, 0);
+    assert.equal(toasts.length, 1);
+
+    // 3. Stop-hook exhausted takeover fires immediate one-time TASK_STALLED Toast (no 60s wait)
+    const ws2 = path.join(tmp, "beta-core");
+    initWorkspace(ws2, { badge: "BETA" });
+    const t2 = path.join(ws2, ".mailbox", "009_stuck.task.md");
+    fs.writeFileSync(t2, "# Task 009\n", "utf8");
+    processHookEvent("Stop", { cwd: ws2, terminationReason: "NO_TOOL_CALL" }, { badge: "BETA", disableNotifications: true, nowMs: 1000 });
+    processHookEvent("Stop", { cwd: ws2, terminationReason: "NO_TOOL_CALL", continuationActive: true }, { badge: "BETA", disableNotifications: true, nowMs: 2000 });
+    processHookEvent("Stop", { cwd: ws2, terminationReason: "NO_TOOL_CALL", continuationActive: true }, { badge: "BETA", disableNotifications: true, nowMs: 3000 });
+
+    const betaToasts = [];
+    const exhaustedRes = await processWorkspaceStalledTasks(ws2, {
+      nowMs: 4000,
+      stallIdleGraceMs: 60000,
+      getConversationStatusFn: async () => "CASCADE_RUN_STATUS_IDLE",
+      dispatchFn,
+      notifyFn: (evt) => betaToasts.push(evt),
+    });
+    assert.equal(exhaustedRes.stalled.length, 1);
+    assert.equal(betaToasts.length, 1);
+    assert.equal(betaToasts[0].title, "[BETA] TASK_STALLED (no reply)");
+    assert.match(exhaustedRes.stalled[0].reason, /stop-hook reminder cap exhausted/);
+  } finally {
+    rmDirSafe(tmp);
+  }
+});
+
+test("BLOCKED_REPLY and extractReplyStatus require line-anchored Status headers and ignore inline backticks, prose, and fenced code blocks", () => {
+  const dir = makeTempDir("grepos-status-regex-");
+  try {
+    initWorkspace(dir, { badge: "ACME" });
+    const mb = path.join(dir, ".mailbox");
+
+    // 1. Real-world non-false-positive: Status: DONE header + inline backtick `Status: BLOCKED|NEEDS_HUMAN` in prose
+    const doneWithProse = [
+      "# Reply 006",
+      "",
+      "Status: DONE",
+      "Gmail: SENT",
+      "",
+      "- Removed count caps while keeping `Status: BLOCKED|NEEDS_HUMAN` circuit breaker intact.",
+      "- Documentation example: `Status: BLOCKED` is only for real human gates.",
+      "```md",
+      "Status: BLOCKED",
+      "```",
+    ].join("\n");
+
+    assert.equal(parseReplyStatusHeader(doneWithProse)?.status, "DONE");
+    assert.equal(extractReplyStatus(doneWithProse), "DONE");
+
+    const replyPath = path.join(mb, "006_clean.reply.md");
+    fs.writeFileSync(replyPath, doneWithProse, "utf8");
+    assert.equal(findBlockedReply(dir, 0), null);
+
+    const gateAllowed = evaluateProgressGate(dir, "007_next.task.md", {
+      badge: "ACME",
+      snapshot: { isGitRepo: false, headCommit: "", shortHead: "", workingTreeHash: "", clean: true },
+      disableNotifications: true,
+    });
+    assert.equal(gateAllowed.allowed, true);
+    assert.equal(gateAllowed.status, "CLOSED");
+
+    // 2. Prose-only or fenced-only mentions without a header line must NOT trip BLOCKED_REPLY
+    const proseOnly = [
+      "# Notes",
+      "- Keep `Status: BLOCKED|NEEDS_HUMAN` check strict.",
+      "- `Status: BLOCKED` in inline code at bullet start.",
+      "Status: `BLOCKED|NEEDS_HUMAN`",
+      "```",
+      "Status: NEEDS_HUMAN",
+      "```",
+    ].join("\n");
+    assert.equal(parseReplyStatusHeader(proseOnly), null);
+    fs.writeFileSync(replyPath, proseOnly, "utf8");
+    assert.equal(findBlockedReply(dir, 0), null);
+
+    // 3. Genuine line-anchored BLOCKED / NEEDS_HUMAN headers (plain, bulleted, bold, backticked single token) MUST trip
+    const genuineHeaders = [
+      "Status: BLOCKED",
+      "- **Status**: NEEDS_HUMAN (awaiting approval)",
+      "* **Status:** BLOCKED（需要扫码登录）",
+      "Status: `BLOCKED` — waiting for payment",
+    ];
+    for (const headerLine of genuineHeaders) {
+      const parsed = parseReplyStatusHeader(`# Reply\n\n${headerLine}\n`);
+      assert.ok(
+        parsed && (parsed.status === "BLOCKED" || parsed.status === "NEEDS_HUMAN"),
+        `Expected blocked status header for: ${headerLine}`,
+      );
+    }
+
+    fs.writeFileSync(replyPath, "# Reply 006\n\n- **Status:** BLOCKED（等待人工确认）\n", "utf8");
+    assert.equal(findBlockedReply(dir, 0)?.status, "BLOCKED");
+    const gateBlocked = evaluateProgressGate(dir, "007_next.task.md", {
+      badge: "ACME",
+      snapshot: { isGitRepo: false, headCommit: "", shortHead: "", workingTreeHash: "", clean: true },
+      disableNotifications: true,
+    });
+    assert.equal(gateBlocked.allowed, false);
+    assert.equal(gateBlocked.code, "BLOCKED_REPLY");
+  } finally {
+    rmDirSafe(dir);
   }
 });
 

@@ -133,11 +133,16 @@ node path\to\grepos\bin\grepos.mjs sourcetree --root C:\grepos
 1. **Align Architect (Gemini Desktop)**: Open a Gemini Desktop conversation mounted on your workspace and send `[ACME 总脑] 读 .mailbox/ARCHITECT.md 就位`.
 2. **Dispatch (Gemini Desktop)**: Ask Gemini to write `C:\grepos\acme-shop\.mailbox\001_cart_fix.task.md`.
 3. **Auto-Wakeup (Antigravity Sidecar)**: `grepos watch` detects the new `.task.md` (SHA-256 deduplicated in `.mailbox/.state.json`), enforces `ProgressGate`, resolves the workspace's conversation (`config.sessionName` → `[<BADGE>]` title → `pinned`), and wakes it via `agentapi send-message --as-user` (with `agy` CLI fallback). In `.mailbox/config.json`, `wakeupMode` defaults to `"auto"`; set `"notify"`, `"confirm"`, or `"manual"` for Toast + clipboard confirmation (**Fail-Closed**: any unrecognized `wakeupMode` or malformed `.mailbox/config.json` falls back to `"notify"`).
-4. **Zero-Password Native `agy` OAuth Gmail Auto-Reply (3-Layer Guarantee)**:
-   - **Layer B (Upfront Wakeup & `AGENTS.md`)**: Newly dispatched tasks instruct `agy` upfront to email the `<= 30`-line receipt to self via Antigravity's built-in OAuth Gmail tool with exact subject `[GREPOS-REPLY] [ACME] 001_cart_fix.reply.md | Status=<DONE|BLOCKED>` and include `Gmail: SENT`.
-   - **Layer A (`Stop` Hook One-Shot Gatekeeper)**: If a mid-flight turn finishes writing `.mailbox/<replyFile>` without `Gmail: SENT`, the `Stop` hook persists `state.gmailRemindedReplies[replyFile] = sha256` **before** returning `{"decision": "continue", "reason": "..."}` — guaranteeing at most **1** reminder per SHA-256 (zero infinite loops).
-   - **Layer C (Sidecar One-Shot Backfill)**: Any pre-existing top-level `.reply.md` (`mtime >= 15s` old) lacking `Gmail: SENT` is backfilled once via `agentapi send-message --as-user`.
-   - Opt out per workspace anytime with `{"gmailFallback": false}` in `.mailbox/config.json` (default `true`).
+4. **Zero-Bare-Stop & Native `agy` OAuth Gmail Auto-Reply (Layered Guarantees)**:
+   - **No-Bare-Stop Defense (3-Layer)**:
+     - *Upfront*: `formatWakeupCommand`, `SessionStart`, and `AGENTS.md` explicitly forbid stopping mid-task to report progress or ask the user to reply "continue" without writing `.reply.md`.
+     - *`Stop` Hook Bounded Guard*: If a top-level `.task.md` still lacks its matching `.reply.md`, `Stop` injects a forced continuation reminder and persists `stopReplyReminders["<taskFile>:<sha256>"]` (default cap: `2` reminders). Once exhausted, it safely releases `{"decision": ""}` with `exhausted: true` for Sidecar escalation.
+     - *Sidecar Stalled-Task Fallback*: For dispatched tasks whose conversation is no longer running (`CASCADE_RUN_STATUS_IDLE` past grace or `exhausted: true`), Sidecar safely nudges continuation when `ProgressGate` confirms forward progress, or fires a one-time `[<BADGE>] TASK_STALLED (no reply)` Toast alert on no-progress / circuit-open / exhausted reminders.
+   - **Native OAuth Gmail Auto-Reply (3-Layer)**:
+     - *Layer B (Upfront)*: Wakeup prompt & `AGENTS.md` instruct `agy` to self-email the `<= 30`-line receipt with subject `[GREPOS-REPLY] [ACME] 001_cart_fix.reply.md | Status=<DONE|BLOCKED>` and include `Gmail: SENT`.
+     - *Layer A (`Stop` One-Shot Gatekeeper)*: Completed receipts lacking `Gmail: SENT` get at most **1** reminder per SHA-256 (`state.gmailRemindedReplies[replyFile] = sha256`).
+     - *Layer C (Sidecar Backfill)*: Pre-existing top-level `.reply.md` (`mtime >= 15s` old) lacking `Gmail: SENT` is backfilled once via `agentapi send-message --as-user`.
+     - Opt out of Gmail reminders per workspace with `{"gmailFallback": false}` in `.mailbox/config.json` (default `true`).
 5. **Notify Automatically (`PostToolUse` / `Stop` hook)**: Archives matching `.task.md`, pops Windows Toast + alert sound, and copies `看信：[ACME] 已完成回单 001_cart_fix.reply.md，请审阅并归档。` to the clipboard.
 6. **Review & Archive (Gemini Desktop)**: Paste `Ctrl+V` (or review the `[GREPOS-REPLY]` email in Gemini App) and move `.reply.md` into `.mailbox/archive/`. Next `SessionStart` prunes any leftover duplicates automatically.
 
@@ -149,7 +154,7 @@ node path\to\grepos\bin\grepos.mjs sourcetree --root C:\grepos
 
 | Trigger | Rule | Action |
 | :--- | :--- | :--- |
-| Blocked Reply | Unreset top-level `.reply.md` matches `Status: BLOCKED\|NEEDS_HUMAN` | Flip `circuit.status = "OPEN"` + one-time Toast |
+| Blocked Reply | Unreset top-level `.reply.md` has a line-anchored `Status: BLOCKED` or `Status: NEEDS_HUMAN` header (outside code fences; ignores inline backtick prose) | Flip `circuit.status = "OPEN"` + one-time Toast |
 | No-Progress (`NO_PROGRESS`) | Re-dispatch on same `NNN_` prefix has identical `(HEAD, git status hash)` to immediately preceding attempt | Flip `OPEN` until human reset |
 | State Oscillation (`OSCILLATION`) | Re-dispatch on same `NNN_` prefix reverts to any earlier snapshot in `history` (last `50` entries, catching `A → B → C → A` cycles) | Flip `OPEN` until human reset |
 | Dispatch Cooldown | Interval `< minCooldownMs` (default `3000` ms in `.mailbox/config.json`) | Temporary throttle (`COOLDOWN`, keeps circuit `CLOSED`) |
@@ -185,7 +190,7 @@ Inspect or reset anytime with `grepos circuit --status --root C:\grepos` or `gre
 | `SessionStart` | Runs `pruneArchived()` and injects a compact reminder only when pending `.task.md` / `.reply.md` items exist | `{}` or `{ "injectSteps": [{ "systemMessage": { "systemMessage": "..." } }] }` |
 | `PreToolUse` | Validates shell commands (`run_command`, `*run_checks*`, `*apply_edits*` `verify`) via `safety-guard.mjs` | `{ "decision": "allow" }` or `{ "decision": "deny", "reason": "..." }` (exit `0`) |
 | `PostToolUse` | Runs `handleReplies()` (SHA-256 dedup + task auto-archive + async Toast/clipboard) | `{}` |
-| `Stop` | Final sweep via `handleReplies()` so replies written via any tool are never missed | `{ "decision": "" }` |
+| `Stop` | Sweeps replies via `handleReplies()`, enforces bounded anti-bare-stop guard (max 2 reminders per `<taskFile>:<sha256>`), and runs one-shot native Gmail gatekeeper | `{ "decision": "" }` or `{ "decision": "continue", "reason": "..." }` |
 
 ### What `safety-guard.mjs` Blocks vs. Allows
 - **Hard-blocked (`decision: "deny"`)**:

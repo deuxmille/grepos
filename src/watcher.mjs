@@ -11,7 +11,11 @@ import path from "node:path";
 import { execFile, spawn } from "node:child_process";
 import {
   buildGmailReminderInstruction,
+  buildStallNudgePrompt,
   claimGmailReminderOnce,
+  DEFAULT_MAX_STOP_REPLY_REMINDERS,
+  DEFAULT_STALL_IDLE_GRACE_MS,
+  DEFAULT_STALL_TIMEOUT_MS,
   dispatchNotification,
   findUnemailedReplies,
   formatWakeupCommand,
@@ -19,6 +23,7 @@ import {
   listMailboxItems,
   loadMailboxState,
   normalizeWakeupMode,
+  readConversationRunStatus,
   readMailboxConfig,
   readWorkspaceBadge,
   resolveConversationId,
@@ -36,6 +41,7 @@ const DEFAULT_DEBOUNCE_MS = 350;
 const DEFAULT_SWEEP_MS = 5000;
 const DEFAULT_REPLY_BACKFILL_MIN_AGE_MS = 15000;
 const FAILED_RETRY_COOLDOWN_MS = 15000;
+const DEFAULT_MAX_NONGIT_STALL_NUDGES = 2;
 
 function execFileAsync(file, args, options = {}) {
   return new Promise((resolve) => {
@@ -483,15 +489,16 @@ export async function processWorkspaceTasks(workspaceDir, options = {}, runtime 
       );
 
       if (outcome.ok) {
+        const dispatchNowMs = options.nowMs ?? Date.now();
         recordProgressDispatch(summary.workspaceDir, {
           taskFile,
           snapshot: gate.snapshot,
-          nowMs: options.nowMs ?? Date.now(),
+          nowMs: dispatchNowMs,
         });
         const refreshed = loadMailboxState(workspaceDir);
         refreshed.dispatchedTasks[taskFile] = {
           sha256: digest,
-          dispatchedAt: new Date().toISOString(),
+          dispatchedAt: new Date(dispatchNowMs).toISOString(),
           conversationId: outcome.conversationId || refreshed.conversationId || "",
           method: outcome.method,
         };
@@ -647,7 +654,332 @@ export async function processWorkspaceReplyBackfill(workspaceDir, options = {}, 
 }
 
 /**
- * Single-pass scan across all workspaces under `rootDir` (tasks + unemailed reply backfill).
+ * Stalled-task fallback detector for dispatched `.task.md` files that still lack
+ * a corresponding `.reply.md` after conversation `Stop`/idle timeout:
+ * - Never interrupts an actively running conversation (`CASCADE_RUN_STATUS_RUNNING`).
+ * - Under `ProgressGate` protection, safely nudges continuation when forward progress
+ *   exists (and Stop-hook reminders are not exhausted).
+ * - Emits a one-time `[<BADGE>] TASK_STALLED (no reply)` Toast alert when Stop-hook
+ *   reminders are exhausted, `ProgressGate` trips (`NO_PROGRESS`/`OSCILLATION`/etc.),
+ *   or continuation recovery cannot proceed.
+ */
+export async function processWorkspaceStalledTasks(workspaceDir, options = {}, runtime = null) {
+  const absWs = path.resolve(workspaceDir);
+  const summary = { workspaceDir: absWs, nudged: [], stalled: [], skipped: [] };
+  const { mailboxDir } = getMailboxPaths(absWs);
+  const { exists, tasks, replies } = listMailboxItems(absWs);
+  if (!exists) return summary;
+
+  const replySet = new Set(replies);
+  const config = readMailboxConfig(absWs);
+  const wakeupMode = normalizeWakeupMode(config.wakeupMode);
+  const badge = readWorkspaceBadge(absWs, config.badge || options.badge);
+  const log = typeof options.logger === "function" ? options.logger : () => {};
+  const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
+  const maxStopReminders = Number.isFinite(options.maxStopReplyReminders)
+    ? Math.max(0, Math.trunc(options.maxStopReplyReminders))
+    : config.maxStopReplyReminders ?? DEFAULT_MAX_STOP_REPLY_REMINDERS;
+  const stallIdleGraceMs = Number.isFinite(options.stallIdleGraceMs)
+    ? Math.max(0, options.stallIdleGraceMs)
+    : config.stallIdleGraceMs ?? DEFAULT_STALL_IDLE_GRACE_MS;
+  const stallTimeoutMs = Number.isFinite(options.stallTimeoutMs)
+    ? Math.max(0, options.stallTimeoutMs)
+    : config.stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS;
+  const maxNonGitNudges = Number.isFinite(options.maxNonGitStallNudges)
+    ? Math.max(0, Math.trunc(options.maxNonGitStallNudges))
+    : DEFAULT_MAX_NONGIT_STALL_NUDGES;
+
+  const notifyFn =
+    options.disableNotifications || process.env.GREPOS_NO_NOTIFY === "1"
+      ? null
+      : typeof options.notifyFn === "function"
+        ? options.notifyFn
+        : dispatchNotification;
+
+  const state = loadMailboxState(absWs);
+  const activeTaskKeys = new Set();
+  const candidates = [];
+
+  for (const taskFile of tasks) {
+    const stem = taskFile.slice(0, -".task.md".length);
+    const replyFile = `${stem}.reply.md`;
+    if (replySet.has(replyFile)) continue;
+
+    const taskPath = path.join(mailboxDir, taskFile);
+    let stat;
+    let digest;
+    try {
+      stat = fs.statSync(taskPath);
+      if (!stat.isFile() || stat.size === 0) continue;
+      digest = sha256File(taskPath);
+    } catch {
+      continue;
+    }
+
+    const taskKey = `${taskFile}:${digest}`;
+    activeTaskKeys.add(taskKey);
+    candidates.push({
+      taskFile,
+      replyFile,
+      taskPath,
+      replyPath: path.join(mailboxDir, replyFile),
+      digest,
+      taskKey,
+    });
+  }
+
+  let stateDirty = false;
+  for (const key of Object.keys(state.stalledTasks || {})) {
+    if (!activeTaskKeys.has(key)) {
+      delete state.stalledTasks[key];
+      stateDirty = true;
+    }
+  }
+  for (const key of Object.keys(state.stopReplyReminders || {})) {
+    if (!activeTaskKeys.has(key)) {
+      delete state.stopReplyReminders[key];
+      stateDirty = true;
+    }
+  }
+  if (stateDirty) {
+    saveMailboxState(absWs, state);
+  }
+  if (candidates.length === 0) return summary;
+
+  const emitStalledAlertOnce = (taskFile, taskKey, digest, reason) => {
+    const latest = loadMailboxState(absWs);
+    const prev =
+      latest.stalledTasks[taskKey] && typeof latest.stalledTasks[taskKey] === "object"
+        ? latest.stalledTasks[taskKey]
+        : {};
+    if (prev.alertedAt) {
+      summary.skipped.push({ file: taskFile, reason: "already-alerted" });
+      return;
+    }
+    const iso = new Date(nowMs).toISOString();
+    latest.stalledTasks[taskKey] = {
+      taskFile,
+      sha256: digest,
+      nudges: Number(prev.nudges || 0),
+      lastNudgeAtMs: Number(prev.lastNudgeAtMs || 0),
+      alertedAt: iso,
+      reason,
+    };
+    saveMailboxState(absWs, latest);
+
+    if (notifyFn) {
+      try {
+        notifyFn({
+          badge,
+          file: taskFile,
+          command: `grepos circuit --status --dir "${absWs}"`,
+          title: `[${badge}] TASK_STALLED (no reply)`,
+          body: `${taskFile} 停滞未产出回执（${reason}），请人工核查会话或重置熔断。`,
+        });
+      } catch {
+        // fail-open
+      }
+    }
+    const alertRecord = {
+      workspace: path.basename(absWs),
+      file: taskFile,
+      badge,
+      reason,
+    };
+    summary.stalled.push(alertRecord);
+    log(`[grepos watch] [${badge}] TASK_STALLED (no reply) ${alertRecord.workspace}/.mailbox/${taskFile}: ${reason}`);
+  };
+
+  for (const item of candidates) {
+    const { taskFile, taskPath, replyPath, digest, taskKey } = item;
+    const latestState = loadMailboxState(absWs);
+    const dispatched = latestState.dispatchedTasks[taskFile];
+    const isDispatched = Boolean(dispatched && dispatched.sha256 === digest);
+    const reminder = latestState.stopReplyReminders[taskKey];
+    const reminderCount =
+      typeof reminder === "number"
+        ? Math.max(0, Math.trunc(reminder))
+        : Number.isFinite(Number(reminder?.count))
+          ? Math.max(0, Math.trunc(Number(reminder.count)))
+          : 0;
+    const isStopExhausted = Boolean(reminder && typeof reminder === "object" && reminder.exhausted);
+
+    if (!isDispatched && !isStopExhausted) {
+      summary.skipped.push({ file: taskFile, reason: "not-dispatched" });
+      continue;
+    }
+
+    const stallEntry = latestState.stalledTasks[taskKey] || {};
+    if (stallEntry.alertedAt) {
+      summary.skipped.push({ file: taskFile, reason: "already-alerted" });
+      continue;
+    }
+
+    const conversationId = dispatched?.conversationId || latestState.conversationId || config.conversationId || "";
+    let convInfo = { status: "", notFullyIdle: false, lastModifiedTime: "", source: "" };
+    if (typeof options.getConversationStatusFn === "function") {
+      const rawStatus = await options.getConversationStatusFn(conversationId, absWs);
+      if (typeof rawStatus === "string") {
+        convInfo = { status: rawStatus.trim().toUpperCase(), notFullyIdle: false, lastModifiedTime: "", source: "mock" };
+      } else if (rawStatus && typeof rawStatus === "object") {
+        convInfo = {
+          status: String(rawStatus.status || "").trim().toUpperCase(),
+          notFullyIdle: Boolean(rawStatus.notFullyIdle),
+          lastModifiedTime: String(rawStatus.lastModifiedTime || ""),
+          source: String(rawStatus.source || "mock"),
+        };
+      }
+    } else if (conversationId) {
+      convInfo = await readConversationRunStatus(conversationId, { geminiDir: options.geminiDir });
+    }
+
+    // Never interrupt or falsely alarm an actively running session
+    if (convInfo.status === "CASCADE_RUN_STATUS_RUNNING" || convInfo.notFullyIdle) {
+      summary.skipped.push({ file: taskFile, reason: "conversation-running" });
+      continue;
+    }
+
+    const dispatchedAtMs = Date.parse(dispatched?.dispatchedAt || "") || 0;
+    const lastNudgeAtMs = Number(stallEntry.lastNudgeAtMs || 0);
+    const lastRemindedAtMs = Date.parse(reminder?.lastRemindedAt || "") || 0;
+    const refMs = Math.max(dispatchedAtMs, lastNudgeAtMs, lastRemindedAtMs);
+    const elapsedMs = refMs > 0 ? Math.max(0, nowMs - refMs) : 0;
+
+    let stalledDetected = false;
+    if (isStopExhausted) {
+      stalledDetected = true;
+    } else if (convInfo.status === "CASCADE_RUN_STATUS_IDLE") {
+      stalledDetected = refMs > 0 && elapsedMs >= stallIdleGraceMs;
+    } else if (isDispatched && dispatched?.method !== "notify") {
+      stalledDetected = refMs > 0 && elapsedMs >= stallTimeoutMs;
+    }
+
+    if (!stalledDetected) {
+      summary.skipped.push({ file: taskFile, reason: "within-grace" });
+      continue;
+    }
+
+    const dedupeKey = `stall::${absWs}::${taskKey}`;
+    if (runtime?.inFlight?.has(dedupeKey)) {
+      summary.skipped.push({ file: taskFile, reason: "in-flight" });
+      continue;
+    }
+
+    if (runtime?.inFlight) runtime.inFlight.add(dedupeKey);
+    try {
+      // Stop hook already exhausted its bounded reminders -> escalate via one-time TASK_STALLED alert
+      if (isStopExhausted) {
+        emitStalledAlertOnce(
+          taskFile,
+          taskKey,
+          digest,
+          `stop-hook reminder cap exhausted (${reminderCount}/${maxStopReminders})`,
+        );
+        continue;
+      }
+
+      if (wakeupMode === "notify" || dispatched?.method === "notify") {
+        summary.skipped.push({ file: taskFile, reason: "notify-mode" });
+        continue;
+      }
+
+      // Evaluate ProgressGate (suppressing duplicate CIRCUIT_OPEN Toast so TASK_STALLED is the single clear alert)
+      const gate = evaluateProgressGate(absWs, taskFile, {
+        badge,
+        notifyFn: () => {},
+        nowMs,
+        minCooldownMs: options.minCooldownMs,
+        snapshot: options.snapshot,
+      });
+
+      if (!gate.allowed) {
+        if (gate.code === "COOLDOWN") {
+          summary.skipped.push({ file: taskFile, reason: "cooldown", retryAfterMs: gate.retryAfterMs });
+          continue;
+        }
+        emitStalledAlertOnce(taskFile, taskKey, digest, `${gate.code}: ${gate.reason}`);
+        continue;
+      }
+
+      const priorNudges = Number(stallEntry.nudges || 0);
+      if (!gate.snapshot.isGitRepo && priorNudges >= maxNonGitNudges) {
+        emitStalledAlertOnce(
+          taskFile,
+          taskKey,
+          digest,
+          `non-git stall recovery cap reached (${priorNudges}/${maxNonGitNudges})`,
+        );
+        continue;
+      }
+
+      const nudgeAttempt = priorNudges + 1;
+      const nudgePrompt = buildStallNudgePrompt({
+        taskFilePath: taskPath,
+        replyFilePath: replyPath,
+        badge,
+        nudgeAttempt,
+        gmailFallback: config.gmailFallback !== false,
+      });
+
+      const outcome = await dispatchTaskWakeup(
+        {
+          workspaceDir: absWs,
+          taskFile,
+          taskPath,
+          replyPath,
+          badge,
+          prompt: nudgePrompt,
+          config,
+        },
+        options,
+      );
+
+      if (outcome.ok) {
+        recordProgressDispatch(absWs, {
+          taskFile,
+          snapshot: gate.snapshot,
+          nowMs,
+        });
+        const updated = loadMailboxState(absWs);
+        updated.stalledTasks[taskKey] = {
+          taskFile,
+          sha256: digest,
+          nudges: nudgeAttempt,
+          lastNudgeAtMs: nowMs,
+          alertedAt: "",
+          reason: "nudged",
+        };
+        saveMailboxState(absWs, updated);
+
+        const nudgeRecord = {
+          workspace: path.basename(absWs),
+          file: taskFile,
+          nudgeAttempt,
+          method: outcome.method,
+          conversationId: outcome.conversationId || conversationId,
+        };
+        summary.nudged.push(nudgeRecord);
+        log(
+          `[grepos watch] stall-nudge #${nudgeAttempt} ${nudgeRecord.workspace}/.mailbox/${taskFile} via ${nudgeRecord.method}`,
+        );
+      } else {
+        emitStalledAlertOnce(
+          taskFile,
+          taskKey,
+          digest,
+          `stall nudge failed: ${outcome.error || "unavailable"}`,
+        );
+      }
+    } finally {
+      if (runtime?.inFlight) runtime.inFlight.delete(dedupeKey);
+    }
+  }
+
+  return summary;
+}
+
+/**
+ * Single-pass scan across all workspaces under `rootDir` (tasks + stalled-task fallback + unemailed reply backfill).
  */
 export async function scanAndDispatchOnce(rootDir, options = {}, runtime = null) {
   const absRoot = path.resolve(rootDir);
@@ -658,6 +990,14 @@ export async function scanAndDispatchOnce(rootDir, options = {}, runtime = null)
   const results = [];
   for (const ws of workspaces) {
     const res = await processWorkspaceTasks(ws, options, runtime);
+    if (options.enableStallCheck !== false) {
+      const st = await processWorkspaceStalledTasks(ws, options, runtime);
+      res.nudged = st.nudged;
+      res.stalled = st.stalled;
+    } else {
+      res.nudged = [];
+      res.stalled = [];
+    }
     if (options.enableReplyBackfill !== false) {
       const bf = await processWorkspaceReplyBackfill(ws, options, runtime);
       res.backfilled = bf.backfilled;

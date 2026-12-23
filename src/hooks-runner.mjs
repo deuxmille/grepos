@@ -13,13 +13,18 @@ import { fileURLToPath } from "node:url";
 import { evaluateToolCall } from "./safety-guard.mjs";
 import {
   buildGmailReminderInstruction,
+  buildNoBareStopInstruction,
   claimGmailReminderOnce,
+  DEFAULT_MAX_STOP_REPLY_REMINDERS,
   findUnemailedReplies,
+  findUnrepliedTasks,
   handleReplies,
   listMailboxItems,
+  NO_BARE_STOP_RULE,
   pruneArchived,
   readMailboxConfig,
   recordConversationId,
+  recordStopReplyReminder,
   sanitizeBadge,
 } from "./mailbox-core.mjs";
 
@@ -108,6 +113,7 @@ export function processHookEvent(eventArg, payload = {}, options = {}) {
       lines.push(
         "- Protocol: read ONLY the assigned .task.md, write <=30-line .reply.md, archive the task, and never scan .mailbox/archive/.",
       );
+      lines.push(`- ${NO_BARE_STOP_RULE}`);
     }
     if (replies.length > 0) {
       lines.push(`- Unarchived replies awaiting review: ${replies.join(", ")}`);
@@ -150,6 +156,7 @@ export function processHookEvent(eventArg, payload = {}, options = {}) {
   if (eventName === "Stop") {
     const cfg = readMailboxConfig(workspaceDir);
     const effectiveBadge = sanitizeBadge(cfg.badge || badge, workspaceDir);
+    const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
     handleReplies(workspaceDir, {
       badge: effectiveBadge,
       notifyFn: options.notifyFn,
@@ -158,14 +165,70 @@ export function processHookEvent(eventArg, payload = {}, options = {}) {
 
     const termReason = String(payload?.terminationReason || "").trim().toUpperCase();
     const normalCompletion = !termReason || termReason === "NO_TOOL_CALL" || termReason === "TERMINAL_STEP_TYPE";
-    if (!normalCompletion || payload?.continuationActive === true || cfg.gmailFallback === false) {
+    if (!normalCompletion) {
+      return { decision: "" };
+    }
+
+    // 1. Anti-bare-stop guard: block bare stop when top-level `<stem>.task.md` still lacks `<stem>.reply.md`.
+    // Bounded per `<taskFile>:<sha256>` (default cap: 2 reminders) so deadlocks always release safely to Sidecar.
+    const maxStopReminders = Number.isFinite(options.maxStopReplyReminders)
+      ? Math.max(0, Math.trunc(options.maxStopReplyReminders))
+      : Number.isFinite(cfg.maxStopReplyReminders)
+        ? cfg.maxStopReplyReminders
+        : DEFAULT_MAX_STOP_REPLY_REMINDERS;
+
+    const unrepliedTasks = findUnrepliedTasks(workspaceDir);
+    if (unrepliedTasks.length > 0 && maxStopReminders > 0) {
+      const stopInstructions = [];
+      for (const task of unrepliedTasks) {
+        if (task.count < maxStopReminders) {
+          const updated = recordStopReplyReminder(workspaceDir, {
+            taskFile: task.file,
+            sha256: task.sha256,
+            maxReminders: maxStopReminders,
+            exhaust: false,
+            nowMs,
+          });
+          stopInstructions.push(
+            buildNoBareStopInstruction({
+              taskFile: task.file,
+              replyFile: task.replyFile,
+              badge: effectiveBadge,
+              attempt: updated.count,
+              maxAttempts: maxStopReminders,
+              gmailFallback: cfg.gmailFallback !== false,
+            }),
+          );
+        } else {
+          // Cap reached -> mark exhausted in `.state.json` for Sidecar stall-alert takeover and release safely
+          recordStopReplyReminder(workspaceDir, {
+            taskFile: task.file,
+            sha256: task.sha256,
+            maxReminders: maxStopReminders,
+            exhaust: true,
+            nowMs,
+          });
+        }
+      }
+
+      if (stopInstructions.length > 0) {
+        return {
+          decision: "continue",
+          reason: stopInstructions.join("\n"),
+        };
+      }
+      return { decision: "" };
+    }
+
+    // 2. Native Gmail one-shot gatekeeper (for completed replies lacking `Gmail: SENT`)
+    if (payload?.continuationActive === true || cfg.gmailFallback === false) {
       return { decision: "" };
     }
 
     const unemailed = findUnemailedReplies(workspaceDir, {
       badge: effectiveBadge,
       minAgeMs: 0,
-      nowMs: options.nowMs,
+      nowMs,
     });
     if (unemailed.length === 0) {
       return { decision: "" };
