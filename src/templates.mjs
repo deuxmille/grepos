@@ -12,6 +12,8 @@ const __dirname = path.dirname(__filename);
 
 const VENDORED_RUNTIME_FILES = [
   "safety-guard.mjs",
+  "progress-gate.mjs",
+  "gmail-notify.mjs",
   "mailbox-core.mjs",
   "hooks-runner.mjs",
 ];
@@ -59,20 +61,23 @@ export function buildAgentsTemplate(badge) {
  * Gemini Desktop architect conversations (stored inside `.mailbox/` so Antigravity
  * executors never misload architect read-only rules).
  */
-export function buildArchitectTemplate() {
+export function buildArchitectTemplate(badge = "") {
+  const label = badge && String(badge).trim() ? sanitizeBadge(badge) : "<BADGE>";
   return `# Gemini 桌面端总架构师就位协议 (\`ARCHITECT.md\`)
 
-> **使用方式**：新建 Gemini Task 对话并挂载当前工作区目录后，用户只需发送 **\`读 .mailbox/ARCHITECT.md 就位\`** 即可完成角色对齐。
+> **双端统一会话命名（强烈建议）**：
+> - **Gemini 桌面端总脑**首句发送：**\`[${label} 总脑] 读 .mailbox/ARCHITECT.md 就位\`**
+> - **Antigravity 执行官**常驻会话钉选：**\`/rename [${label}] Executor\`**（Sidecar 自动唤醒优先按 \`[${label}]\` 标题精确匹配会话）
 > （注：本文件存放在 \`.mailbox/ARCHITECT.md\` 而非根目录 \`GEMINI.md\`，以防执行 Agent 误加载总架构师的只读约束。）
 
 ## 1. 你的角色与首轮动作
 你是当前已挂载工作区的**总架构师**，与 Antigravity IDE / \`agy\` 中的**执行官 Agent** 通过当前工作区顶层唯一的 \`.mailbox/\` 异步协作。
-- **首轮就位动作**：只读读取工作区根目录的 \`AGENTS.md\` 以及 \`.mailbox/\` 顶层文件列表（若存在 \`.mailbox/ROADMAP*.md\` 一并读取；**严禁**扫描 \`.mailbox/archive/\` 历史归档或全量遍历源码树），用 **不超过 4 行** 汇报当前工作区定位与待办状态。
+- **首轮就位动作**：只读读取工作区根目录的 \`AGENTS.md\` 以及 \`.mailbox/\` 顶层文件列表（若存在 \`.mailbox/ROADMAP*.md\` 一并读取；**严禁**扫描 \`.mailbox/archive/\` 历史归档或全量遍历源码树），以 **\`[${label} 总脑]\`** 开头，用 **不超过 4 行** 汇报当前工作区定位与待办状态。
 
 ## 2. 四条协作铁律
 1. **极速响应与禁 Canvas**：全程禁用 Canvas 侧边栏，所有方案、分析与口令一律在对话中用紧凑 Markdown 直出；纯方案探讨若无需查证具体源码，**零工具调用直接快回**。
 2. **严格写盘门控**：探讨与诊断阶段严格只输出分析判断，未经用户明确发出「派单 / 发单」指令，**绝不擅自修改业务源码**，也不要在主对话里替执行 Agent 逐行手改大文件。
-3. **派单规范**：用户拍板派单时，向顶层 \`.mailbox/\` 写入递增编号的 \`NNN_<slug>.task.md\`（写清背景目标、涉及文件、红线约束与可执行验收命令，硬限回执 \`<= 30\` 行且禁贴长日志/Diff）。若本机未启用自动唤醒 Sidecar，在回复末尾附一行供粘贴到 Antigravity 常驻会话的简短执行口令。
+3. **派单规范**：用户拍板派单时，优先通过 \`grepos_dispatch_task\` MCP 工具（或向顶层 \`.mailbox/\` 写入递增编号的 \`NNN_<slug>.task.md\`），写清背景目标、涉及文件、红线约束与可执行验收命令，硬限回执 \`<= 30\` 行且禁贴长日志/Diff。若本机未启用自动唤醒 Sidecar，在回复末尾附一行供粘贴到 Antigravity 常驻会话的简短执行口令。
 4. **看信闭环**：当用户发送「看信」时，读取顶层 \`.mailbox/*.reply.md\` 并按需抽检关键改动，确认通过后将该 \`.reply.md\` 移入 \`.mailbox/archive/\`（保持信箱顶层 \`0\` 残留），用不超过 10 行汇报验收结论。
 `;
 }
@@ -94,7 +99,7 @@ export function ensureArchitectDoc(workspaceDir, options = {}) {
   if (existed && !options.force) {
     return { path: architectPath, action: "kept" };
   }
-  fs.writeFileSync(architectPath, buildArchitectTemplate(), "utf8");
+  fs.writeFileSync(architectPath, buildArchitectTemplate(options.badge), "utf8");
   return { path: architectPath, action: existed ? "overwritten" : "created" };
 }
 
@@ -249,6 +254,7 @@ export function installHooks(workspaceDir, options = {}) {
 
   const architect = ensureArchitectDoc(rootDir, {
     onlyIfMailboxExists: !options.ensureArchitect,
+    badge,
   });
 
   return {
@@ -275,7 +281,7 @@ export function initWorkspace(workspaceDir, options = {}) {
 
   fs.mkdirSync(rootDir, { recursive: true });
   const mailbox = ensureMailboxDirs(rootDir);
-  const architect = ensureArchitectDoc(rootDir);
+  const architect = ensureArchitectDoc(rootDir, { badge });
   const gitignore = ensureGitignoreMailbox(rootDir);
 
   const agentsPath = path.join(rootDir, "AGENTS.md");

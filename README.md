@@ -103,59 +103,87 @@ node path\to\grepos\bin\grepos.mjs install-hooks --badge QUANT --dir C:\grepos\q
 node path\to\grepos\bin\grepos.mjs status --root C:\grepos
 ```
 
-### Step 2: Pin Persistent Sessions with `/rename` / 用 `/rename` 钉选常驻会话
+### Step 2: Dual-End `[BADGE]` Session Naming / 双端统一 `[BADGE]` 会话命名
 
-Open each repository in Antigravity and immediately name its dedicated conversation so your context stays warm across tasks:
+Use matching `[<BADGE>]` labels on both sides so `grepos` Sidecar can match the right conversation by title deterministically (priority: `config.sessionName` → `[<BADGE>]` title match → `pinned: true` → latest modified):
 
-```text
-/rename [ACME] Executor
-/rename [QUANT] Executor
-```
+- **Gemini Desktop (Architect)** first message:
+  ```text
+  [ACME 总脑] 读 .mailbox/ARCHITECT.md 就位
+  ```
+- **Antigravity (Executor)** pinned session name:
+  ```text
+  /rename [ACME] Executor
+  /rename [QUANT] Executor
+  ```
 
-Keep **one** long-lived Gemini Desktop conversation connected to `C:\grepos` as the architect/reviewer, and **one** `/rename`-pinned Antigravity session per repository as its executor.
-
-### Step 3: Enable Auto-Wakeup Sidecar & Sourcetree Sync / 开启自动唤醒 Sidecar 与 Sourcetree 同步
+### Step 3: Enable Auto-Wakeup Sidecar, Local MCP & Optional Gmail Fallback / 开启自动唤醒 Sidecar、本地 MCP 与 Gmail 通知
 
 ```powershell
 # Install and enable the official Antigravity Sidecar (`grepos-mailbox`)
 # Automatically backs up ~/.gemini/config/config.json before merging
 node path\to\grepos\bin\grepos.mjs install-sidecar --root C:\grepos
 
+# Register the zero-dependency local `grepos mcp` stdio server in ~/.gemini/ MCP configs
+node path\to\grepos\bin\grepos.mjs install-mcp --root C:\grepos
+
+# Optional: create ~/.gemini/config/grepos-gmail.json template (`enabled: false`) for Gmail fallback
+node path\to\grepos\bin\grepos.mjs gmail-setup
+node path\to\grepos\bin\grepos.mjs gmail-test --badge ACME
+
 # Optional: sync all Git repositories under your root (depth <= 3) into Sourcetree bookmarks.xml
 node path\to\grepos\bin\grepos.mjs sourcetree --root C:\grepos
 ```
 
-### Step 4: Run the Full-Auto Loop / 跑通全自动闭环
+### Step 4: Run the Full-Auto Loop (with `ProgressGate` Safety) / 跑通带熔断保护的全自动闭环
 
-1. **Align Architect (Gemini Desktop)**: Open a Gemini Desktop conversation mounted on your workspace and send `读 .mailbox/ARCHITECT.md 就位`.
-2. **Dispatch (Gemini Desktop)**: Ask Gemini to write `C:\grepos\acme-shop\.mailbox\001_cart_fix.task.md`.
-3. **Auto-Wakeup (Antigravity Sidecar)**: `grepos watch` detects the new `.task.md` (SHA-256 deduplicated in `.mailbox/.state.json`), resolves the workspace's pinned `conversationId` (`.mailbox/.state.json` -> read-only local Antigravity index), and wakes it automatically via `agentapi send-message --as-user` (with `agy` CLI fallback). In `.mailbox/config.json`, `wakeupMode` defaults to `"auto"`; set `"notify"`, `"confirm"`, or `"manual"` to switch a workspace to Toast + clipboard manual confirmation (**Fail-Closed**: any unrecognized `wakeupMode` value or malformed `.mailbox/config.json` automatically falls back to `"notify"`).
+1. **Align Architect (Gemini Desktop)**: Open a Gemini Desktop conversation mounted on your workspace and send `[ACME 总脑] 读 .mailbox/ARCHITECT.md 就位`.
+2. **Dispatch (Gemini Desktop / MCP)**: Call `grepos_dispatch_task` (or write `C:\grepos\acme-shop\.mailbox\001_cart_fix.task.md`). `ProgressGate` verifies the circuit is `CLOSED` before any dispatch proceeds.
+3. **Auto-Wakeup (Antigravity Sidecar)**: `grepos watch` detects the new `.task.md` (SHA-256 deduplicated in `.mailbox/.state.json`), enforces `ProgressGate`, resolves the workspace's conversation (`config.sessionName` → `[<BADGE>]` title → `pinned`), and wakes it via `agentapi send-message --as-user` (with `agy` CLI fallback). In `.mailbox/config.json`, `wakeupMode` defaults to `"auto"`; set `"notify"`, `"confirm"`, or `"manual"` for Toast + clipboard confirmation (**Fail-Closed**: any unrecognized `wakeupMode` or malformed `.mailbox/config.json` falls back to `"notify"`).
 4. **Notify Automatically (`PostToolUse` / `Stop` hook)**: The moment `001_cart_fix.reply.md` is written:
    - `grepos` archives `001_cart_fix.task.md` into `.mailbox/archive/` if still in top-level `.mailbox/`.
    - SHA-256 deduplication in `.mailbox/.state.json` guarantees each receipt notifies **exactly once**.
-   - On Windows, an async hidden PowerShell worker pops a native **Toast**, plays a subtle alert sound, and copies:
-     ```text
-     看信：[ACME] 已完成回单 001_cart_fix.reply.md，请审阅并归档。
-     ```
-5. **Review & Archive (Gemini Desktop)**: Press `Ctrl+V` + `Enter` in Gemini Desktop. Gemini reads the `<= 30`-line receipt and archives it.
+   - On Windows, an async hidden PowerShell worker pops a native **Toast**, plays a subtle alert sound, and copies `看信：[ACME] 已完成回单 001_cart_fix.reply.md，请审阅并归档。` to the clipboard.
+   - When `~/.gemini/config/grepos-gmail.json` has `enabled: true`, a detached worker also emails a sanitized `<= 30`-line `[GREPOS-REPLY]` receipt via proxy-aware SMTPS (`smtp.gmail.com:465` with HTTP `CONNECT` proxy auto-detection) or `sendCommand`.
+5. **Review & Archive**: Call `grepos_read_replies` + `grepos_archive_reply` (or paste `Ctrl+V` in Gemini Desktop).
 6. **Auto-Prune (`SessionStart` hook)**: Whenever a new Antigravity session starts, any top-level file whose non-empty copy already exists in `.mailbox/archive/` is automatically cleaned up.
 
 ---
 
-## CLI Reference / 命令参考
+## `ProgressGate` Circuit Breaker / 前向进度熔断器
+
+Both `grepos watch` and `grepos mcp` (`grepos_dispatch_task`) enforce `ProgressGate` state persisted in `.mailbox/.state.json` (`circuit`):
+
+| Trigger | Default Threshold (`.mailbox/config.json`) | Action |
+| :--- | :--- | :--- |
+| Blocked Reply | Top-level `.reply.md` matches `Status: BLOCKED\|NEEDS_HUMAN` | Flip `circuit.status = "OPEN"` + one-time Toast |
+| Runaway Epoch | `epochDispatches >= maxAutoRounds` (`5`) | Flip `OPEN` until human reset |
+| Prefix Retry Limit | Same `NNN_` prefix retried `> maxTaskRetries` (`2`) | Flip `OPEN` |
+| No-Progress / A↔B Oscillation | Retry of same `NNN_` has unchanged `(HEAD, git status hash)` or matches an earlier state in `history` (last 10) | Flip `OPEN` (`NO_PROGRESS` / `OSCILLATION`) |
+| Dispatch Cooldown | Interval `< minCooldownMs` (`15000` ms) | Temporary throttle (`COOLDOWN`, keeps circuit `CLOSED`) |
+
+Inspect or reset anytime with `grepos circuit --status --root C:\grepos` or `grepos circuit --reset --dir C:\grepos\acme-shop` (or MCP tool `grepos_reset_circuit`).
+
+---
+
+## CLI & MCP Reference / 命令与 MCP 工具参考
 
 | Command | Description |
 | :--- | :--- |
 | `grepos init [--badge <BADGE>] [--dir <path>] [--mode vendored\|global\|linked]` | Idempotently creates `.mailbox/archive/`, `.mailbox/ARCHITECT.md`, adds `.mailbox/` to `.gitignore`, creates a `< 2 KB` `AGENTS.md` (if absent), and installs `.agents/hooks.json`. |
 | `grepos install-hooks [--badge <BADGE>] [--dir <path>] [--mode vendored\|global\|linked] [--architect]` | Installs or updates only the `"grepos"` entry in `.agents/hooks.json` (and creates missing `.mailbox/ARCHITECT.md`) while preserving unrelated hooks and existing `AGENTS.md`. |
 | `grepos status [--root <dir>] [--dir <path>] [--json]` | Summarizes pending `.task.md` and `.reply.md` files for one workspace or all direct child workspaces under `--root`. Never scans `.mailbox/archive/`. |
-| `grepos watch --root <dir> [--once] [--debounce <ms>] [--interval <ms>]` | Watches `<root>/*/.mailbox/*.task.md` with SHA-256 dedup and wakes matching Antigravity conversations via `agentapi` -> `agy` -> Toast fallback. |
+| `grepos watch --root <dir> [--once] [--debounce <ms>] [--interval <ms>]` | Watches `<root>/*/.mailbox/*.task.md` under `ProgressGate` + SHA-256 dedup and wakes matching Antigravity conversations (`agentapi` -> `agy` -> Toast). |
 | `grepos install-sidecar --root <dir> [--id <id>] [--config-dir <path>]` | Generates `~/.gemini/config/sidecars/grepos-mailbox/sidecar.json` and backs up + merges `enabled: true` into `~/.gemini/config/config.json`. |
+| `grepos circuit [--status\|--reset] [--dir <path>\|--root <dir>] [--json]` | Inspects or resets `ProgressGate` circuit breaker state across one workspace or an entire root. |
+| `grepos mcp [--root <dir>]` | Starts the zero-dependency stdio MCP server (auto-detects NDJSON & `Content-Length` framing) exposing `grepos_status`, `grepos_read_replies`, `grepos_archive_reply`, `grepos_dispatch_task`, and `grepos_reset_circuit`. |
+| `grepos install-mcp --root <dir> [--gemini-dir <path>]` | Backs up discovered `~/.gemini/` MCP config files and merges `mcpServers.grepos`. |
+| `grepos gmail-setup [--config <path>]` / `grepos gmail-test [--badge <BADGE>]` | Initializes `~/.gemini/config/grepos-gmail.json` (`enabled: false`, credentials never stored in repo) and tests proxy-aware `[GREPOS-REPLY]` email delivery. |
 | `grepos sourcetree --root <dir> [--bookmarks <path>] [--folder <name>] [--max-depth <n>] [--force]` | Discovers Git repos (depth `<= 3`) and idempotently merges a `grepos` `BookmarkFolderNode` into Sourcetree's `bookmarks.xml` after creating a timestamped `.bak`. Refuses to write while `SourceTree.exe` is running unless `--force` is passed. |
 | `grepos hook <session-start\|pre-tool-use\|post-tool-use\|stop> [--badge <BADGE>]` | Executes a single Antigravity hook lifecycle event, records `conversationId` in `.mailbox/.state.json`, and emits strict protojson on `stdout`. |
 
 ### Hook Modes (`--mode`)
-- `vendored` *(default)*: Copies the 3 lightweight ESM runtime modules into `.agents/grepos/` and writes a portable, zero-absolute-path `.agents/hooks.json` that works on Windows `cmd /c` and Unix `sh -c` without global installation.
+- `vendored` *(default)*: Copies the zero-dependency ESM runtime modules into `.agents/grepos/` and writes a portable, zero-absolute-path `.agents/hooks.json` that works on Windows `cmd /c` and Unix `sh -c` without global installation.
 - `global`: Invokes `grepos hook ...` from `PATH` (for globally installed `npm i -g grepos`).
 - `linked`: Invokes `node "<path>/src/hooks-runner.mjs"` directly for local development.
 

@@ -11,6 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { dispatchGmailReplyDetached, isGmailAutoSendEnabled } from "./gmail-notify.mjs";
 
 const STATE_FILE_NAME = ".state.json";
 const CONFIG_FILE_NAME = "config.json";
@@ -170,6 +171,19 @@ function defaultState() {
     conversationUpdatedAt: "",
     notifiedReplies: {},
     dispatchedTasks: {},
+    emailedReplies: {},
+    circuit: {
+      status: "CLOSED",
+      reason: "",
+      openedAt: "",
+      epochDispatches: 0,
+      lastDispatchAtMs: 0,
+      taskRetries: {},
+      history: [],
+      resetAtMs: 0,
+      notifiedOpenedAt: "",
+      preApprovedTasks: {},
+    },
   };
 }
 
@@ -194,6 +208,14 @@ function loadStateFromFile(stateFile) {
             parsed.dispatchedTasks && typeof parsed.dispatchedTasks === "object"
               ? { ...parsed.dispatchedTasks }
               : {},
+          emailedReplies:
+            parsed.emailedReplies && typeof parsed.emailedReplies === "object"
+              ? { ...parsed.emailedReplies }
+              : {},
+          circuit:
+            parsed.circuit && typeof parsed.circuit === "object" && !Array.isArray(parsed.circuit)
+              ? { ...base.circuit, ...parsed.circuit }
+              : base.circuit,
         };
       }
     }
@@ -251,9 +273,22 @@ export function normalizeWakeupMode(raw) {
   return "notify";
 }
 
+function parsePositiveInt(val, fallback) {
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < 1) return fallback;
+  return Math.trunc(n);
+}
+
+function parseNonNegativeInt(val, fallback) {
+  if (val === undefined || val === null || val === "") return fallback;
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < 0) return fallback;
+  return Math.trunc(n);
+}
+
 /**
  * Read optional `.mailbox/config.json` for a workspace.
- * - Missing file -> defaults `{ wakeupMode: "auto" }`.
+ * - Missing file -> defaults `{ wakeupMode: "auto", maxTaskRetries: 2, maxAutoRounds: 5, minCooldownMs: 15000 }`.
  * - Existing file that fails JSON parsing or is not a plain object -> Fail-Closed `{ wakeupMode: "notify" }`.
  */
 export function readMailboxConfig(workspaceDir) {
@@ -262,13 +297,15 @@ export function readMailboxConfig(workspaceDir) {
     wakeupMode: "auto",
     badge: "",
     conversationId: "",
+    sessionName: "",
     model: "",
+    maxTaskRetries: 2,
+    maxAutoRounds: 5,
+    minCooldownMs: 15000,
   };
   const failClosed = {
+    ...defaults,
     wakeupMode: "notify",
-    badge: "",
-    conversationId: "",
-    model: "",
   };
   if (!fs.existsSync(configFile)) return defaults;
   try {
@@ -278,7 +315,11 @@ export function readMailboxConfig(workspaceDir) {
       wakeupMode: normalizeWakeupMode(parsed.wakeupMode),
       badge: typeof parsed.badge === "string" ? parsed.badge.trim() : "",
       conversationId: typeof parsed.conversationId === "string" ? parsed.conversationId.trim() : "",
+      sessionName: typeof parsed.sessionName === "string" ? parsed.sessionName.trim() : "",
       model: typeof parsed.model === "string" ? parsed.model.trim() : "",
+      maxTaskRetries: parsePositiveInt(parsed.maxTaskRetries, defaults.maxTaskRetries),
+      maxAutoRounds: parsePositiveInt(parsed.maxAutoRounds, defaults.maxAutoRounds),
+      minCooldownMs: parseNonNegativeInt(parsed.minCooldownMs, defaults.minCooldownMs),
     };
   } catch {
     return failClosed;
@@ -338,17 +379,20 @@ function findMatchingProjectIds(geminiDir, normalizedTarget) {
   return matched;
 }
 
-function readAnnotationFlags(appDataDir, conversationId) {
+function readAnnotationMeta(appDataDir, conversationId) {
   const annPath = path.join(appDataDir, "annotations", `${conversationId}.pbtxt`);
   try {
-    if (!fs.existsSync(annPath)) return { archived: false, pinned: false };
+    if (!fs.existsSync(annPath)) return { archived: false, pinned: false, title: "" };
     const text = fs.readFileSync(annPath, "utf8");
+    const titleMatch = /\btitle\s*:\s*"((?:\\.|[^"\\])*)"/.exec(text);
+    const title = titleMatch ? titleMatch[1].replace(/\\"/g, '"').replace(/\\\\/g, "\\") : "";
     return {
       archived: /\barchived\s*:\s*true\b/i.test(text),
       pinned: /\bpinned\s*:\s*true\b/i.test(text),
+      title,
     };
   } catch {
-    return { archived: false, pinned: false };
+    return { archived: false, pinned: false, title: "" };
   }
 }
 
@@ -392,14 +436,47 @@ function rowMatchesWorkspace(row, normalizedTarget, matchingProjectIds) {
   return false;
 }
 
+function scoreCandidateTitle(title, sessionName, badgeTag) {
+  const lowerTitle = String(title || "").trim().toLowerCase();
+  const lowerSession = String(sessionName || "").trim().toLowerCase();
+  const lowerBadgeTag = String(badgeTag || "").trim().toLowerCase();
+
+  let sessionMatch = 0;
+  if (lowerSession && lowerTitle) {
+    if (lowerTitle === lowerSession) sessionMatch = 2;
+    else if (lowerTitle.includes(lowerSession)) sessionMatch = 1;
+  }
+  const badgeMatch = lowerBadgeTag && lowerTitle && lowerTitle.includes(lowerBadgeTag) ? 1 : 0;
+  return { sessionMatch, badgeMatch };
+}
+
+function compareConversationCandidates(a, b, sessionName, badgeTag) {
+  const sa = scoreCandidateTitle(a.title, sessionName, badgeTag);
+  const sb = scoreCandidateTitle(b.title, sessionName, badgeTag);
+  if (sa.sessionMatch !== sb.sessionMatch) return sb.sessionMatch - sa.sessionMatch;
+  if (sa.badgeMatch !== sb.badgeMatch) return sb.badgeMatch - sa.badgeMatch;
+  if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+  return String(b.lastModifiedTime || "").localeCompare(String(a.lastModifiedTime || ""));
+}
+
 /**
  * Read-only fallback lookup against local `%USERPROFILE%\.gemini\` Antigravity
  * SQLite summary index (`conversation_summaries.db`) + `annotations/*.pbtxt`
- * + `config/projects/*.json`. Prefers unarchived, top-level, pinned conversations.
+ * + `config/projects/*.json`.
+ * Ranking priority:
+ * 1. Exact/substring match on `config.sessionName` (if configured)
+ * 2. `title` containing `[<effectiveBadge>]` (case-insensitive)
+ * 3. `pinned: true`
+ * 4. `lastModifiedTime DESC`
  */
 export async function findConversationInGeminiStore(workspaceDir, options = {}) {
   const normalizedTarget = normalizeWorkspacePath(workspaceDir);
   if (!normalizedTarget) return null;
+
+  const cfg = readMailboxConfig(workspaceDir);
+  const sessionName = String(options.sessionName ?? cfg.sessionName ?? "").trim();
+  const effectiveBadge = sanitizeBadge(options.badge || cfg.badge, workspaceDir);
+  const badgeTag = `[${effectiveBadge}]`;
 
   const geminiDir = path.resolve(
     options.geminiDir || process.env.GEMINI_HOME || path.join(os.homedir(), ".gemini"),
@@ -433,13 +510,13 @@ export async function findConversationInGeminiStore(workspaceDir, options = {}) 
         for (const row of rows) {
           if (!row?.conversation_id) continue;
           if (!rowMatchesWorkspace(row, normalizedTarget, matchingProjectIds)) continue;
-          const flags = readAnnotationFlags(appDataDir, row.conversation_id);
-          if (flags.archived) continue;
+          const meta = readAnnotationMeta(appDataDir, row.conversation_id);
+          if (meta.archived) continue;
           candidates.push({
             conversationId: String(row.conversation_id),
-            title: String(row.title || ""),
+            title: String(meta.title || row.title || ""),
             projectId: String(row.project_id || ""),
-            pinned: flags.pinned,
+            pinned: meta.pinned,
             lastModifiedTime: String(row.last_modified_time || ""),
             source: "gemini-sqlite",
           });
@@ -457,10 +534,7 @@ export async function findConversationInGeminiStore(workspaceDir, options = {}) 
   }
 
   if (candidates.length > 0) {
-    candidates.sort((a, b) => {
-      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-      return b.lastModifiedTime.localeCompare(a.lastModifiedTime);
-    });
+    candidates.sort((a, b) => compareConversationCandidates(a, b, sessionName, badgeTag));
     return candidates[0];
   }
 
@@ -492,21 +566,17 @@ export async function findConversationInGeminiStore(workspaceDir, options = {}) 
         const convs = Array.isArray(data?.conversations) ? data.conversations : [];
         const filtered = convs
           .filter((c) => c?.id && !c?.metadata?.parentConversationId && !c?.annotations?.archived)
-          .sort((a, b) => {
-            const aPinned = Boolean(a?.annotations?.pinned);
-            const bPinned = Boolean(b?.annotations?.pinned);
-            if (aPinned !== bPinned) return aPinned ? -1 : 1;
-            return String(b?.state?.updateTime || "").localeCompare(String(a?.state?.updateTime || ""));
-          });
-        if (filtered.length > 0) {
-          return {
-            conversationId: String(filtered[0].id),
-            title: String(filtered[0]?.annotations?.title || filtered[0]?.state?.summary || ""),
+          .map((c) => ({
+            conversationId: String(c.id),
+            title: String(c?.annotations?.title || c?.state?.summary || ""),
             projectId,
-            pinned: Boolean(filtered[0]?.annotations?.pinned),
-            lastModifiedTime: String(filtered[0]?.state?.updateTime || ""),
+            pinned: Boolean(c?.annotations?.pinned),
+            lastModifiedTime: String(c?.state?.updateTime || ""),
             source: "conversation-service",
-          };
+          }))
+          .sort((a, b) => compareConversationCandidates(a, b, sessionName, badgeTag));
+        if (filtered.length > 0) {
+          return filtered[0];
         }
       } catch {
         // fail open
@@ -705,6 +775,7 @@ export function handleReplies(workspaceDir, options = {}) {
   const result = {
     badge,
     notified: [],
+    emailed: [],
     skipped: [],
     archivedTasks: [],
   };
@@ -714,12 +785,22 @@ export function handleReplies(workspaceDir, options = {}) {
 
   const state = loadStateFromFile(stateFile);
   let stateDirty = false;
+  const gmailEnabled =
+    !options.disableEmail &&
+    process.env.GREPOS_NO_EMAIL !== "1" &&
+    (typeof options.emailFn === "function" || isGmailAutoSendEnabled({ configPath: options.gmailConfigPath }));
 
   // Prune stale state keys for replies that have already been removed/archived
   const activeReplySet = new Set(replies);
   for (const key of Object.keys(state.notifiedReplies)) {
     if (!activeReplySet.has(key)) {
       delete state.notifiedReplies[key];
+      stateDirty = true;
+    }
+  }
+  for (const key of Object.keys(state.emailedReplies)) {
+    if (!activeReplySet.has(key)) {
+      delete state.emailedReplies[key];
       stateDirty = true;
     }
   }
@@ -739,17 +820,27 @@ export function handleReplies(workspaceDir, options = {}) {
     const prev = state.notifiedReplies[replyFile];
     if (prev && prev.sha256 === digest) {
       result.skipped.push(replyFile);
-      continue;
+    } else {
+      const command = formatReviewCommand(badge, replyFile);
+      state.notifiedReplies[replyFile] = {
+        sha256: digest,
+        notifiedAt: new Date().toISOString(),
+      };
+      stateDirty = true;
+      result.notified.push({ file: replyFile, sha256: digest, command });
     }
 
-    const command = formatReviewCommand(badge, replyFile);
-    state.notifiedReplies[replyFile] = {
-      sha256: digest,
-      notifiedAt: new Date().toISOString(),
-    };
-    stateDirty = true;
-
-    result.notified.push({ file: replyFile, sha256: digest, command });
+    if (gmailEnabled) {
+      const prevEmail = state.emailedReplies[replyFile];
+      if (!prevEmail || prevEmail.sha256 !== digest) {
+        state.emailedReplies[replyFile] = {
+          sha256: digest,
+          sentAt: new Date().toISOString(),
+        };
+        stateDirty = true;
+        result.emailed.push({ file: replyFile, sha256: digest, fullPath });
+      }
+    }
   }
 
   if (stateDirty) {
@@ -768,6 +859,25 @@ export function handleReplies(workspaceDir, options = {}) {
         });
       } catch {
         // Notification errors must never fail the hook
+      }
+    }
+  }
+
+  if (gmailEnabled && result.emailed.length > 0) {
+    for (const item of result.emailed) {
+      try {
+        if (typeof options.emailFn === "function") {
+          options.emailFn({
+            badge,
+            file: item.file,
+            replyPath: item.fullPath,
+            sha256: item.sha256,
+          });
+        } else {
+          dispatchGmailReplyDetached({ badge, replyPath: item.fullPath });
+        }
+      } catch {
+        // Detached email errors must never fail the hook
       }
     }
   }

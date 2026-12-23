@@ -23,11 +23,31 @@ import {
   resolveConversationId,
 } from "../src/mailbox-core.mjs";
 import { processHookEvent } from "../src/hooks-runner.mjs";
-import { buildAgentsTemplate, ensureArchitectDoc, initWorkspace, installHooks } from "../src/templates.mjs";
+import { buildAgentsTemplate, buildArchitectTemplate, ensureArchitectDoc, initWorkspace, installHooks } from "../src/templates.mjs";
 import { formatStatusTable, scanStatus } from "../src/status.mjs";
 import { dispatchTaskWakeup, scanAndDispatchOnce, startMailboxWatcher } from "../src/watcher.mjs";
 import { installSidecar } from "../src/sidecar.mjs";
 import { discoverGitRepos, mergeBookmarksXml, syncSourcetreeBookmarks } from "../src/sourcetree.mjs";
+import {
+  evaluateProgressGate,
+  getCircuitStatus,
+  recordProgressDispatch,
+  resetCircuit,
+} from "../src/progress-gate.mjs";
+import {
+  executeMcpTool,
+  formatMcpResponse,
+  installMcpConfigs,
+} from "../src/mcp-server.mjs";
+import {
+  buildReplyEmailPayload,
+  parseWindowsProxyRegistry,
+  resolveProxyUrl,
+  sendGmailReply,
+  sendSmtpTlsMail,
+  setupGmailConfig,
+} from "../src/gmail-notify.mjs";
+import net from "node:net";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -603,6 +623,7 @@ test("watcher deduplicates tasks by SHA-256, respects wakeupMode, and cascades a
     const watcher = await startMailboxWatcher(root, {
       debounceMs: 40,
       sweepMs: 0,
+      minCooldownMs: 0,
       logger: () => {},
       dispatchFn: async (info) => {
         liveDispatched.push(info.taskFile);
@@ -863,6 +884,374 @@ test("syncSourcetreeBookmarks blocks when SourceTree.exe is running unless force
     assert.equal(forced.sourcetreeRunning, true);
     assert.equal(fs.existsSync(forced.backupPath), true);
     assert.match(fs.readFileSync(bookmarksPath, "utf8"), /<Name>acme-shop<\/Name>/);
+  } finally {
+    rmDirSafe(tmp);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 3c. v0.3.0 ProgressGate, MCP stdio server, [BADGE] title matching, Gmail notify
+// ---------------------------------------------------------------------------
+
+test("ProgressGate blocks BLOCKED/NEEDS_HUMAN replies, retries, maxAutoRounds, no-progress, oscillation, and cooldown", async () => {
+  const dir = makeTempDir("grepos-pg-");
+  try {
+    initWorkspace(dir, { badge: "ACME" });
+    const mb = path.join(dir, ".mailbox");
+    const toastCalls = [];
+    const notifyFn = (evt) => toastCalls.push(evt);
+
+    // 1. Cooldown throttles temporarily without opening circuit
+    const snapA = { isGitRepo: true, headCommit: "aaa1111", shortHead: "aaa1111", workingTreeHash: "hashA", clean: true };
+    const snapB = { isGitRepo: true, headCommit: "bbb2222", shortHead: "bbb2222", workingTreeHash: "hashB", clean: false };
+    const snapC = { isGitRepo: true, headCommit: "ccc3333", shortHead: "ccc3333", workingTreeHash: "hashC", clean: false };
+
+    const g0 = evaluateProgressGate(dir, "001_first.task.md", { snapshot: snapA, nowMs: 1000, minCooldownMs: 15000, notifyFn });
+    assert.equal(g0.allowed, true);
+    recordProgressDispatch(dir, { taskFile: "001_first.task.md", snapshot: snapA, nowMs: 1000 });
+
+    const gCool = evaluateProgressGate(dir, "002_second.task.md", { snapshot: snapB, nowMs: 5000, minCooldownMs: 15000, notifyFn });
+    assert.equal(gCool.allowed, false);
+    assert.equal(gCool.code, "COOLDOWN");
+    assert.equal(gCool.status, "CLOSED");
+    assert.equal(toastCalls.length, 0);
+
+    // 2. No-progress on retry of same numeric prefix 001_ -> opens circuit & notifies Toast once
+    const gNoProg = evaluateProgressGate(dir, "001_retry.task.md", { badge: "ACME", snapshot: snapA, nowMs: 20000, minCooldownMs: 0, notifyFn });
+    assert.equal(gNoProg.allowed, false);
+    assert.equal(gNoProg.status, "OPEN");
+    assert.equal(gNoProg.code, "NO_PROGRESS");
+    assert.equal(toastCalls.length, 1);
+    assert.match(toastCalls[0].title, /\[ACME\] CIRCUIT_OPEN:/);
+
+    // Repeated evaluation while OPEN must NOT spam another Toast
+    const gAlready = evaluateProgressGate(dir, "002_other.task.md", { snapshot: snapB, nowMs: 21000, minCooldownMs: 0, notifyFn });
+    assert.equal(gAlready.code, "CIRCUIT_ALREADY_OPEN");
+    assert.equal(toastCalls.length, 1);
+
+    // 3. Reset clears circuit -> A->B->A oscillation triggers OSCILLATION
+    resetCircuit(dir, { nowMs: 30000 });
+    assert.equal(getCircuitStatus(dir).circuit.status, "CLOSED");
+    fs.writeFileSync(path.join(mb, "config.json"), JSON.stringify({ maxTaskRetries: 5, maxAutoRounds: 10, minCooldownMs: 0 }), "utf8");
+    recordProgressDispatch(dir, { taskFile: "004_a.task.md", snapshot: snapA, nowMs: 30001 });
+    recordProgressDispatch(dir, { taskFile: "004_b.task.md", snapshot: snapB, nowMs: 30002 });
+    const gOsc = evaluateProgressGate(dir, "004_c.task.md", { snapshot: snapA, nowMs: 30003, notifyFn });
+    assert.equal(gOsc.allowed, false);
+    assert.equal(gOsc.status, "OPEN");
+    assert.equal(gOsc.code, "OSCILLATION");
+
+    // 4. Same prefix retry limit > maxTaskRetries (default 2)
+    resetCircuit(dir, { nowMs: 40000 });
+    fs.writeFileSync(path.join(mb, "config.json"), JSON.stringify({ maxTaskRetries: 2, maxAutoRounds: 5, minCooldownMs: 0 }), "utf8");
+    recordProgressDispatch(dir, { taskFile: "005_try1.task.md", snapshot: snapA, nowMs: 40001 });
+    recordProgressDispatch(dir, { taskFile: "005_try2.task.md", snapshot: snapB, nowMs: 40002 });
+    const gRetry = evaluateProgressGate(dir, "005_try3.task.md", { snapshot: snapC, nowMs: 40003, notifyFn });
+    assert.equal(gRetry.allowed, false);
+    assert.equal(gRetry.code, "MAX_TASK_RETRIES");
+
+    // 5. maxAutoRounds breach & history cap (<= 10)
+    resetCircuit(dir, { nowMs: 50000 });
+    fs.writeFileSync(path.join(mb, "config.json"), JSON.stringify({ maxTaskRetries: 2, maxAutoRounds: 12, minCooldownMs: 0 }), "utf8");
+    for (let i = 1; i <= 12; i += 1) {
+      const prefix = String(i).padStart(3, "0");
+      recordProgressDispatch(dir, {
+        taskFile: `${prefix}_step.task.md`,
+        snapshot: { isGitRepo: true, headCommit: `c${i}`, shortHead: `c${i}`, workingTreeHash: `h${i}`, clean: true },
+        nowMs: 50000 + i,
+      });
+    }
+    assert.equal(getCircuitStatus(dir).circuit.history.length, 10, "history must be capped at 10 entries");
+    const gRounds = evaluateProgressGate(dir, "013_step.task.md", { snapshot: snapC, nowMs: 51000, notifyFn });
+    assert.equal(gRounds.allowed, false);
+    assert.equal(gRounds.code, "MAX_AUTO_ROUNDS");
+
+    // 6. Status: BLOCKED / NEEDS_HUMAN reply opens circuit until reset
+    resetCircuit(dir, { nowMs: 60000 });
+    const blockedReplyPath = path.join(mb, "020_stuck.reply.md");
+    fs.writeFileSync(blockedReplyPath, "# Reply\n\nStatus: NEEDS_HUMAN\nNeed approval\n", "utf8");
+    const futureTime = new Date(Date.now() + 5000);
+    fs.utimesSync(blockedReplyPath, futureTime, futureTime);
+    const gBlocked = evaluateProgressGate(dir, "021_next.task.md", { snapshot: snapA, nowMs: Date.now() + 6000, notifyFn });
+    assert.equal(gBlocked.allowed, false);
+    assert.equal(gBlocked.code, "BLOCKED_REPLY");
+
+    // Reset after blocked reply allows next dispatch cleanly
+    resetCircuit(dir, { nowMs: Date.now() + 10000 });
+    const gAfterReset = evaluateProgressGate(dir, "021_next.task.md", { snapshot: snapA, nowMs: Date.now() + 11000, notifyFn });
+    assert.equal(gAfterReset.allowed, true);
+  } finally {
+    rmDirSafe(dir);
+  }
+});
+
+test("grepos mcp server handles both NDJSON and Content-Length framing, enforces ProgressGate & path scope, and installMcpConfigs merges safely", async () => {
+  const root = makeTempDir("grepos-mcp-root-");
+  const fakeGemini = makeTempDir("grepos-mcp-gemini-");
+  try {
+    const ws = path.join(root, "acme-shop");
+    initWorkspace(ws, { badge: "ACME" });
+    fs.writeFileSync(path.join(ws, ".mailbox", "001_done.reply.md"), "# Reply 001\nStatus: DONE\n", "utf8");
+    fs.writeFileSync(path.join(ws, ".mailbox", "archive", "000_secret.reply.md"), "ARCHIVE_ONLY\n", "utf8");
+
+    // Path traversal & invalid filename rejection
+    assert.throws(() => executeMcpTool(root, "grepos_read_replies", { workspace: "../outside" }), /escapes configured root/i);
+    assert.throws(() => executeMcpTool(root, "grepos_dispatch_task", { workspace: "acme-shop", taskFile: "bad_name.md", content: "x" }), /must match NNN_/i);
+    assert.throws(() => executeMcpTool(root, "grepos_archive_reply", { workspace: "acme-shop", replyFile: "archive/000_secret.reply.md" }), /bare filename/i);
+
+    // Live subprocess test over stdio with BOTH NDJSON and Content-Length framing
+    const req1 = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } }) + "\n";
+    const notif = JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n";
+    const req2 = JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }) + "\n";
+    const req3 = JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "grepos_read_replies", arguments: { workspace: "acme-shop" } } }) + "\n";
+    const req4 = JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "grepos_archive_reply", arguments: { workspace: "acme-shop", replyFile: "001_done.reply.md" } } }) + "\n";
+    const req5Body = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 5,
+      method: "tools/call",
+      params: {
+        name: "grepos_dispatch_task",
+        arguments: { workspace: "acme-shop", taskFile: "002_new_feature.task.md", content: "# Task 002\n" },
+      },
+    });
+    const req5Lsp = formatMcpResponse(JSON.parse(req5Body), "content-length");
+    const req6Lsp = formatMcpResponse({ jsonrpc: "2.0", id: 6, method: "ping" }, "content-length");
+
+    const proc = spawnSync(process.execPath, [path.join(REPO_ROOT, "bin", "grepos.mjs"), "mcp", "--root", root], {
+      input: req1 + notif + req2 + req3 + req4 + req5Lsp + req6Lsp,
+      encoding: "utf8",
+      env: { ...process.env, GREPOS_NO_NOTIFY: "1" },
+    });
+    assert.equal(proc.status, 0, proc.stderr);
+
+    // First 4 responses are NDJSON lines, followed by 2 Content-Length responses
+    const stdout = proc.stdout;
+    const clStart = stdout.indexOf("Content-Length:");
+    assert.ok(clStart > 0, `Expected Content-Length response in stdout: ${stdout}`);
+    const ndjsonLines = stdout.slice(0, clStart).trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    assert.equal(ndjsonLines.length, 4);
+    assert.equal(ndjsonLines[0].result.protocolVersion, "2025-03-26");
+    assert.equal(ndjsonLines[1].result.tools.length, 5);
+    const repliesPayload = JSON.parse(ndjsonLines[2].result.content[0].text);
+    assert.equal(repliesPayload.replies.length, 1);
+    assert.equal(repliesPayload.replies[0].file, "001_done.reply.md");
+    assert.doesNotMatch(ndjsonLines[2].result.content[0].text, /ARCHIVE_ONLY/);
+    const archPayload = JSON.parse(ndjsonLines[3].result.content[0].text);
+    assert.equal(archPayload.archived, true);
+    assert.equal(fs.existsSync(path.join(ws, ".mailbox", "archive", "001_done.reply.md")), true);
+
+    // Parse the 2 Content-Length responses
+    const clSection = stdout.slice(clStart);
+    const clMatches = [...clSection.matchAll(/Content-Length:\s*(\d+)\r\n\r\n/g)];
+    assert.equal(clMatches.length, 2);
+    const resp5 = JSON.parse(clSection.slice(clMatches[0].index + clMatches[0][0].length, clMatches[0].index + clMatches[0][0].length + Number(clMatches[0][1])));
+    assert.equal(resp5.id, 5);
+    assert.equal(JSON.parse(resp5.result.content[0].text).dispatched, true);
+    assert.equal(fs.existsSync(path.join(ws, ".mailbox", "002_new_feature.task.md")), true);
+
+    // Pre-approved MCP task must NOT be double-counted or blocked by cooldown when watcher picks it up immediately
+    const preEpoch = getCircuitStatus(ws).circuit.epochDispatches;
+    assert.equal(preEpoch, 1);
+    const watcherScan = await scanAndDispatchOnce(root, {
+      dispatchFn: async () => ({ ok: true, method: "mock-agentapi", conversationId: "conv-1" }),
+      disableNotifications: true,
+    });
+    assert.equal(watcherScan.results[0].dispatched.length, 1);
+    assert.equal(getCircuitStatus(ws).circuit.epochDispatches, 1, "MCP pre-approved task must not double-count epochDispatches");
+
+    // installMcpConfigs backs up and merges config/mcp_config.json, settings.json, and empty antigravity-ide/mcp_config.json
+    fs.mkdirSync(path.join(fakeGemini, "config"), { recursive: true });
+    fs.mkdirSync(path.join(fakeGemini, "antigravity"), { recursive: true });
+    fs.mkdirSync(path.join(fakeGemini, "antigravity-ide"), { recursive: true });
+    fs.writeFileSync(
+      path.join(fakeGemini, "config", "mcp_config.json"),
+      JSON.stringify({ mcpServers: { existing: { url: "http://127.0.0.1:9999/mcp" } } }, null, 2),
+      "utf8",
+    );
+    fs.writeFileSync(path.join(fakeGemini, "settings.json"), JSON.stringify({ ide: { hasSeenNudge: true } }, null, 2), "utf8");
+    fs.writeFileSync(path.join(fakeGemini, "antigravity-ide", "mcp_config.json"), "", "utf8");
+
+    const installed = installMcpConfigs({
+      root,
+      geminiDir: fakeGemini,
+      nodePath: "node",
+      now: new Date(2026, 11, 24, 1, 0, 0),
+    });
+    assert.equal(installed.updated.length, 4);
+    const globalCfg = JSON.parse(fs.readFileSync(path.join(fakeGemini, "config", "mcp_config.json"), "utf8"));
+    assert.ok(globalCfg.mcpServers.existing, "Existing MCP servers must be preserved");
+    assert.deepEqual(globalCfg.mcpServers.grepos.args.slice(1), ["mcp", "--root", root]);
+    const cliSettings = JSON.parse(fs.readFileSync(path.join(fakeGemini, "settings.json"), "utf8"));
+    assert.equal(cliSettings.ide.hasSeenNudge, true);
+    assert.ok(cliSettings.mcpServers.grepos);
+    assert.equal(fs.existsSync(path.join(fakeGemini, "config", "mcp_config.json.bak.20261224T010000")), true);
+  } finally {
+    rmDirSafe(root);
+    rmDirSafe(fakeGemini);
+  }
+});
+
+test("dual-end [BADGE] ARCHITECT.md template and title-aware conversationId ranking", async () => {
+  const archText = buildArchitectTemplate("ACME");
+  assert.match(archText, /\[ACME 总脑\] 读 \.mailbox\/ARCHITECT\.md 就位/);
+  assert.match(archText, /\/rename \[ACME\] Executor/);
+
+  const tmp = makeTempDir("grepos-title-");
+  try {
+    const ws = path.join(tmp, "acme-shop");
+    initWorkspace(ws, { badge: "ACME" });
+
+    const fakeGemini = path.join(tmp, "gemini");
+    const appData = path.join(fakeGemini, "antigravity");
+    const annDir = path.join(appData, "annotations");
+    fs.mkdirSync(annDir, { recursive: true });
+
+    const { pathToFileURL } = await import("node:url");
+    const wsUri = pathToFileURL(ws).href;
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(path.join(appData, "conversation_summaries.db"));
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id text PRIMARY KEY,
+        title text NOT NULL DEFAULT "",
+        workspace_uris text NOT NULL,
+        project_id text NOT NULL DEFAULT "",
+        parent_conversation_id text NOT NULL DEFAULT "",
+        nesting_depth integer NOT NULL DEFAULT 0,
+        last_modified_time datetime NOT NULL,
+        killed numeric NOT NULL DEFAULT 0
+      );
+    `);
+    const ins = db.prepare(
+      "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    );
+    ins.run("conv-pinned-generic", "Random Pinned Chat", JSON.stringify([wsUri]), "", "", 0, "2026-12-24 00:50:00+00:00", 0);
+    ins.run("conv-badge-match", "[ACME] Executor", JSON.stringify([wsUri]), "", "", 0, "2026-12-24 00:40:00+00:00", 0);
+    ins.run("conv-session-match", "Custom Dedicated Runner", JSON.stringify([wsUri]), "", "", 0, "2026-12-24 00:30:00+00:00", 0);
+    db.close();
+
+    fs.writeFileSync(path.join(annDir, "conv-pinned-generic.pbtxt"), 'title:"Random Pinned Chat" pinned:true', "utf8");
+
+    // 1. Without sessionName -> [ACME] title match beats generic pinned newer conversation
+    const byBadge = await findConversationInGeminiStore(ws, { geminiDir: fakeGemini, badge: "ACME", allowHttp: false });
+    assert.equal(byBadge?.conversationId, "conv-badge-match");
+
+    // 2. With config.sessionName -> sessionName match beats [ACME] title match
+    fs.writeFileSync(path.join(ws, ".mailbox", "config.json"), JSON.stringify({ sessionName: "Custom Dedicated Runner" }), "utf8");
+    const bySession = await findConversationInGeminiStore(ws, { geminiDir: fakeGemini, badge: "ACME", allowHttp: false });
+    assert.equal(bySession?.conversationId, "conv-session-match");
+  } finally {
+    rmDirSafe(tmp);
+  }
+});
+
+test("gmail-notify parses Windows proxy registry, caps <=30-line payload, tunnels HTTP CONNECT, supports sendCommand, and deduplicates in handleReplies", async () => {
+  // Registry parsing
+  assert.equal(
+    parseWindowsProxyRegistry("ProxyEnable    REG_DWORD    0x1\r\nProxyServer    REG_SZ    127.0.0.1:8080\r\n"),
+    "http://127.0.0.1:8080",
+  );
+  assert.equal(
+    parseWindowsProxyRegistry("ProxyEnable    REG_DWORD    0x1\r\nProxyServer    REG_SZ    http=127.0.0.1:8081;https=127.0.0.1:8082\r\n"),
+    "http://127.0.0.1:8082",
+  );
+  assert.equal(
+    parseWindowsProxyRegistry("ProxyEnable    REG_DWORD    0x0\r\nProxyServer    REG_SZ    127.0.0.1:8080\r\n"),
+    "",
+  );
+
+  // Proxy precedence: config > env > registry
+  assert.equal(
+    resolveProxyUrl({ proxyUrl: "http://127.0.0.1:9001" }, { env: { HTTPS_PROXY: "http://127.0.0.1:9002" }, readRegistryFn: () => "http://127.0.0.1:9003" }),
+    "http://127.0.0.1:9001",
+  );
+  assert.equal(
+    resolveProxyUrl({}, { env: { HTTPS_PROXY: "http://127.0.0.1:9002" }, readRegistryFn: () => "http://127.0.0.1:9003" }),
+    "http://127.0.0.1:9002",
+  );
+  assert.equal(
+    resolveProxyUrl({}, { env: {}, readRegistryFn: () => "http://127.0.0.1:9003" }),
+    "http://127.0.0.1:9003",
+  );
+
+  // Payload subject & <=30-line cap
+  const longContent = ["Status: BLOCKED", ...Array.from({ length: 45 }, (_, i) => `line ${i + 2}`)].join("\n");
+  const payload = buildReplyEmailPayload({ badge: "ACME", replyFile: "004_test.reply.md", content: longContent });
+  assert.equal(payload.subject, "[GREPOS-REPLY] [ACME] 004_test.reply.md | Status=BLOCKED");
+  assert.equal(payload.body.trimEnd().split("\n").length, 30);
+
+  const tmp = makeTempDir("grepos-gmail-");
+  try {
+    // setupGmailConfig idempotency
+    const cfgPath = path.join(tmp, "grepos-gmail.json");
+    assert.equal(setupGmailConfig({ configPath: cfgPath }).action, "created");
+    assert.equal(JSON.parse(fs.readFileSync(cfgPath, "utf8")).enabled, false);
+    assert.equal(setupGmailConfig({ configPath: cfgPath }).action, "kept");
+
+    // External sendCommand hook
+    const capturePath = path.join(tmp, "captured.json");
+    const sendRes = await sendGmailReply(
+      { badge: "ACME", replyFile: "000_gmail_smoke_test.reply.md", content: "Status: DONE\nhello\n" },
+      {
+        config: {
+          enabled: true,
+          user: "bot@example.com",
+          to: "owner@example.com",
+          sendCommand: [
+            process.execPath,
+            "-e",
+            `const fs=require('fs');const body=fs.readFileSync(0,'utf8');fs.writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({to:process.env.GREPOS_EMAIL_TO,subject:process.env.GREPOS_EMAIL_SUBJECT,body}));`,
+          ],
+        },
+      },
+    );
+    assert.equal(sendRes.ok, true);
+    assert.equal(sendRes.transport, "send-command");
+    const captured = JSON.parse(fs.readFileSync(capturePath, "utf8"));
+    assert.equal(captured.to, "owner@example.com");
+    assert.equal(captured.subject, "[GREPOS-REPLY] [ACME] 000_gmail_smoke_test.reply.md | Status=DONE");
+
+    // Verify HTTP CONNECT wire framing against a local loopback proxy server
+    let receivedConnect = "";
+    const proxyServer = net.createServer((socket) => {
+      socket.once("data", (buf) => {
+        receivedConnect = buf.toString("latin1");
+        socket.end("HTTP/1.1 407 Proxy Auth Required\r\n\r\n");
+      });
+    });
+    await new Promise((resolve) => proxyServer.listen(0, "127.0.0.1", resolve));
+    const { port: proxyPort } = proxyServer.address();
+    try {
+      await assert.rejects(
+        () =>
+          sendSmtpTlsMail({
+            host: "smtp.example.com",
+            port: 465,
+            user: "bot@example.com",
+            appPassword: "dummy-password",
+            to: "owner@example.com",
+            subject: "Test",
+            body: "Hi",
+            proxyUrl: `http://127.0.0.1:${proxyPort}`,
+            timeoutMs: 3000,
+          }),
+        /Proxy CONNECT rejected: HTTP\/1\.1 407/,
+      );
+      assert.match(receivedConnect, /^CONNECT smtp\.example\.com:465 HTTP\/1\.1\r\nHost: smtp\.example\.com:465\r\n\r\n/);
+    } finally {
+      proxyServer.close();
+    }
+
+    // handleReplies deduplicates emailedReplies by SHA-256
+    const ws = path.join(tmp, "ws");
+    initWorkspace(ws, { badge: "ACME" });
+    fs.writeFileSync(path.join(ws, ".mailbox", "005_done.reply.md"), "Status: DONE\nfirst\n", "utf8");
+    const emailed = [];
+    handleReplies(ws, { badge: "ACME", disableNotifications: true, emailFn: (e) => emailed.push(e) });
+    handleReplies(ws, { badge: "ACME", disableNotifications: true, emailFn: (e) => emailed.push(e) });
+    assert.equal(emailed.length, 1, "Same reply SHA-256 must only email once");
+    fs.writeFileSync(path.join(ws, ".mailbox", "005_done.reply.md"), "Status: DONE\nsecond\n", "utf8");
+    handleReplies(ws, { badge: "ACME", disableNotifications: true, emailFn: (e) => emailed.push(e) });
+    assert.equal(emailed.length, 2, "Updated reply SHA-256 must email again");
   } finally {
     rmDirSafe(tmp);
   }

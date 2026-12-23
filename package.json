@@ -1,7 +1,7 @@
 {
   "name": "grepos",
-  "version": "0.2.0",
-  "description": "Zero-dependency asynchronous .mailbox/ workflow CLI and native Antigravity hooks kit for multi-repo Gemini Desktop + Antigravity orchestration.",
+  "version": "0.3.0",
+  "description": "Zero-dependency asynchronous .mailbox/ workflow CLI, native Antigravity hooks, ProgressGate circuit breaker, stdio MCP server, and Gmail fallback.",
   "type": "module",
   "license": "MIT",
   "engines": {
@@ -14,11 +14,14 @@
     ".": "./src/mailbox-core.mjs",
     "./safety-guard": "./src/safety-guard.mjs",
     "./mailbox-core": "./src/mailbox-core.mjs",
+    "./progress-gate": "./src/progress-gate.mjs",
     "./hooks-runner": "./src/hooks-runner.mjs",
     "./templates": "./src/templates.mjs",
     "./status": "./src/status.mjs",
     "./watcher": "./src/watcher.mjs",
     "./sidecar": "./src/sidecar.mjs",
+    "./mcp-server": "./src/mcp-server.mjs",
+    "./gmail-notify": "./src/gmail-notify.mjs",
     "./sourcetree": "./src/sourcetree.mjs"
   },
   "files": [

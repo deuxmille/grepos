@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
  * grepos CLI — Zero-dependency asynchronous .mailbox/ workflow, Antigravity hooks,
- * Sidecar auto-wakeup daemon, and Sourcetree bookmark sync toolkit.
+ * Sidecar auto-wakeup daemon, ProgressGate circuit breaker, stdio MCP server,
+ * proxy-aware Gmail fallback, and Sourcetree bookmark sync toolkit.
  */
 
 import fs from "node:fs";
@@ -10,9 +11,12 @@ import { fileURLToPath } from "node:url";
 import { initWorkspace, installHooks } from "../src/templates.mjs";
 import { formatStatusTable, scanStatus } from "../src/status.mjs";
 import { runHookCli } from "../src/hooks-runner.mjs";
-import { scanAndDispatchOnce, startMailboxWatcher } from "../src/watcher.mjs";
+import { discoverWatchWorkspaces, scanAndDispatchOnce, startMailboxWatcher } from "../src/watcher.mjs";
 import { installSidecar } from "../src/sidecar.mjs";
 import { syncSourcetreeBookmarks } from "../src/sourcetree.mjs";
+import { getCircuitStatus, resetCircuit } from "../src/progress-gate.mjs";
+import { installMcpConfigs, startMcpStdioServer } from "../src/mcp-server.mjs";
+import { loadGmailConfig, sendGmailReply, setupGmailConfig } from "../src/gmail-notify.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -20,15 +24,15 @@ const __dirname = path.dirname(__filename);
 function readVersion() {
   try {
     const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, "../package.json"), "utf8"));
-    return pkg.version || "0.1.0";
+    return pkg.version || "0.3.0";
   } catch {
-    return "0.1.0";
+    return "0.3.0";
   }
 }
 
 function printHelp() {
   const version = readVersion();
-  process.stdout.write(`grepos v${version} — Zero-server .mailbox/ workflow, Antigravity hooks & Sidecar CLI
+  process.stdout.write(`grepos v${version} — Zero-server .mailbox/ workflow, Antigravity hooks, Sidecar & MCP CLI
 
 Usage:
   grepos init [--badge <BADGE>] [--dir <path>] [--mode vendored|global|linked]
@@ -36,6 +40,11 @@ Usage:
   grepos status [--root <grepos_root>] [--dir <path>] [--json]
   grepos watch --root <grepos_root> [--once] [--debounce <ms>] [--interval <ms>]
   grepos install-sidecar --root <grepos_root> [--id <sidecar_id>] [--config-dir <path>]
+  grepos circuit [--status|--reset] [--dir <path>|--root <grepos_root>] [--json]
+  grepos mcp [--root <grepos_root>]
+  grepos install-mcp --root <grepos_root> [--gemini-dir <path>]
+  grepos gmail-setup [--config <path>]
+  grepos gmail-test [--badge <BADGE>] [--config <path>]
   grepos sourcetree --root <grepos_root> [--bookmarks <path>] [--folder <name>] [--max-depth <n>] [--force]
   grepos hook <session-start|pre-tool-use|post-tool-use|stop> [--badge <BADGE>] [--dir <path>]
 
@@ -43,13 +52,18 @@ Commands:
   init             Idempotently create .mailbox/archive/, .mailbox/ARCHITECT.md, .gitignore, <2KB AGENTS.md, and .agents/hooks.json.
   install-hooks    Install or update .agents/hooks.json (and missing .mailbox/ARCHITECT.md) without modifying AGENTS.md.
   status           Summarize pending .task.md and .reply.md files for one workspace or all repos under --root.
-  watch            Watch <root>/*/.mailbox/*.task.md and automatically wake matching Antigravity conversations.
+  watch            Watch <root>/*/.mailbox/*.task.md and wake matching Antigravity sessions under ProgressGate enforcement.
   install-sidecar  Install and enable the official Antigravity Sidecar (\`grepos-mailbox\`) with config.json backup.
+  circuit          Inspect (\`--status\`) or reset (\`--reset\`) ProgressGate circuit breaker state for a workspace or root.
+  mcp              Start the zero-dependency stdio MCP server scoped strictly to \`--root\`.
+  install-mcp      Discover ~/.gemini/ MCP configs, back up originals, and merge \`mcpServers.grepos\`.
+  gmail-setup      Create ~/.gemini/config/grepos-gmail.json template (\`enabled: false\`) if missing.
+  gmail-test       Send a smoke-test \`[GREPOS-REPLY]\` email via configured proxy-aware SMTPS or \`sendCommand\`.
   sourcetree       Scan Git repos under --root (depth <= 3) and merge them into Sourcetree bookmarks.xml with backup.
   hook             Execute an Antigravity lifecycle hook handler (reads JSON payload from stdin).
 
 Options:
-  --badge <NAME>      Workspace label for notifications and clipboard commands (defaults to folder name).
+  --badge <NAME>      Workspace label for notifications, session titles, and clipboard commands.
   --dir <PATH>        Target workspace directory (defaults to current working directory).
   --root <PATH>       Parent directory containing multiple workspaces.
   --mode <MODE>       Hook invocation mode: vendored (default), global, or linked.
@@ -59,11 +73,15 @@ Options:
   --interval <MS>     Periodic sweep interval in ms for \`grepos watch\` (default: 5000; 0 disables).
   --id <ID>           Sidecar ID for \`install-sidecar\` (default: grepos-mailbox).
   --config-dir <PATH> Override Antigravity config directory (default: ~/.gemini/config).
+  --gemini-dir <PATH> Override ~/.gemini root directory for \`install-mcp\`.
+  --config <PATH>     Override grepos-gmail.json path for \`gmail-setup\` / \`gmail-test\`.
+  --status            Show ProgressGate circuit status (default for \`grepos circuit\`).
+  --reset             Reset ProgressGate circuit breaker to CLOSED.
   --bookmarks <PATH>  Override Sourcetree bookmarks.xml path.
   --folder <NAME>     Top-level Sourcetree folder name (default: grepos).
   --max-depth <N>     Maximum repo discovery depth for \`sourcetree\` (default: 3).
   --force             Allow \`sourcetree\` to write bookmarks.xml even while SourceTree.exe is running.
-  --json              Output machine-readable JSON for \`grepos status\`.
+  --json              Output machine-readable JSON for \`status\` or \`circuit\`.
   -v, --version       Show CLI version.
   -h, --help          Show this help message.
 `);
@@ -80,10 +98,14 @@ function parseOptions(argv) {
     forceAgents: false,
     architect: false,
     once: false,
+    statusFlag: false,
+    resetFlag: false,
     debounce: undefined,
     interval: undefined,
     id: "",
     configDir: "",
+    geminiDir: "",
+    config: "",
     bookmarks: "",
     folder: "",
     maxDepth: undefined,
@@ -116,6 +138,14 @@ function parseOptions(argv) {
       opts.configDir = argv[++i];
     } else if (arg.startsWith("--config-dir=")) {
       opts.configDir = arg.slice("--config-dir=".length);
+    } else if (arg === "--gemini-dir" && i + 1 < argv.length) {
+      opts.geminiDir = argv[++i];
+    } else if (arg.startsWith("--gemini-dir=")) {
+      opts.geminiDir = arg.slice("--gemini-dir=".length);
+    } else if (arg === "--config" && i + 1 < argv.length) {
+      opts.config = argv[++i];
+    } else if (arg.startsWith("--config=")) {
+      opts.config = arg.slice("--config=".length);
     } else if (arg === "--bookmarks" && i + 1 < argv.length) {
       opts.bookmarks = argv[++i];
     } else if (arg.startsWith("--bookmarks=")) {
@@ -146,6 +176,10 @@ function parseOptions(argv) {
       opts.architect = true;
     } else if (arg === "--once") {
       opts.once = true;
+    } else if (arg === "--status") {
+      opts.statusFlag = true;
+    } else if (arg === "--reset") {
+      opts.resetFlag = true;
     } else if (arg === "-h" || arg === "--help") {
       opts.help = true;
     } else if (arg === "-v" || arg === "--version") {
@@ -159,6 +193,26 @@ function parseOptions(argv) {
 }
 
 const VALID_MODES = new Set(["vendored", "global", "linked"]);
+
+function formatCircuitTable(entries) {
+  const pad = (s, w) => (s.length >= w ? s : s + " ".repeat(w - s.length));
+  const rows = entries.map((e) => ({
+    workspace: e.name,
+    status: e.circuit.status,
+    epoch: `${e.circuit.epochDispatches}/${e.thresholds.maxAutoRounds}`,
+    retries: String(Object.keys(e.circuit.taskRetries || {}).length),
+    reason: e.circuit.reason || "-",
+  }));
+  const headers = { workspace: "Workspace", status: "Circuit", epoch: "Epoch", retries: "Tracked", reason: "Reason" };
+  const cols = ["workspace", "status", "epoch", "retries", "reason"];
+  const widths = {};
+  for (const col of cols) {
+    widths[col] = Math.max(headers[col].length, ...rows.map((r) => r[col].length));
+  }
+  const fmt = (row) => cols.map((col) => pad(row[col], widths[col])).join(" | ");
+  const div = cols.map((col) => "-".repeat(widths[col])).join("-+-");
+  return [fmt(headers), div, ...rows.map(fmt)].join("\n") + "\n";
+}
 
 async function main() {
   const argv = process.argv.slice(2);
@@ -242,6 +296,112 @@ async function main() {
     } else {
       process.stdout.write(formatStatusTable(report));
     }
+    return;
+  }
+
+  if (command === "circuit") {
+    const targets = opts.root
+      ? discoverWatchWorkspaces(opts.root)
+      : [path.resolve(opts.dir || opts.positionals[0] || process.cwd())];
+    if (targets.length === 0) {
+      throw new Error(`No workspaces found under ${opts.root}`);
+    }
+
+    if (opts.resetFlag) {
+      const results = targets.map((ws) => {
+        const circuit = resetCircuit(ws);
+        return { workspaceDir: ws, name: path.basename(ws), circuit };
+      });
+      if (opts.json) {
+        process.stdout.write(`${JSON.stringify(results, null, 2)}\n`);
+      } else {
+        for (const r of results) {
+          process.stdout.write(`Reset circuit breaker to CLOSED: ${r.name} (${r.workspaceDir})\n`);
+        }
+      }
+      return;
+    }
+
+    const entries = targets.map((ws) => getCircuitStatus(ws));
+    if (opts.json) {
+      process.stdout.write(`${JSON.stringify(entries, null, 2)}\n`);
+    } else {
+      process.stdout.write(formatCircuitTable(entries));
+    }
+    return;
+  }
+
+  if (command === "mcp") {
+    const rootDir = opts.root || opts.dir || opts.positionals[0] || process.cwd();
+    startMcpStdioServer(rootDir);
+    return;
+  }
+
+  if (command === "install-mcp") {
+    const rootDir = opts.root || opts.dir || opts.positionals[0] || process.cwd();
+    const res = installMcpConfigs({
+      root: rootDir,
+      geminiDir: opts.geminiDir || undefined,
+      greposBinPath: __filename,
+    });
+    const lines = [
+      `Installed grepos MCP server (root: ${res.rootDir})`,
+      `  command: ${res.serverEntry.command} ${res.serverEntry.args.join(" ")}`,
+    ];
+    if (res.updated.length === 0) {
+      lines.push(`  updated: none (no MCP config directories found under ${res.geminiDir})`);
+    } else {
+      for (const item of res.updated) {
+        lines.push(
+          `  [${item.action}] ${item.path}${item.backupPath ? ` (backup: ${item.backupPath})` : ""}`,
+        );
+      }
+    }
+    process.stdout.write(`${lines.join("\n")}\n`);
+    return;
+  }
+
+  if (command === "gmail-setup") {
+    const res = setupGmailConfig({
+      configPath: opts.config || undefined,
+      force: opts.force,
+    });
+    process.stdout.write(
+      [
+        `Gmail notification config (${res.action}): ${res.configPath}`,
+        "  Status: fill `user` + Gmail App Password (or `appPasswordFile` / `GREPOS_GMAIL_APP_PASSWORD`) and set `enabled: true`.",
+      ].join("\n") + "\n",
+    );
+    return;
+  }
+
+  if (command === "gmail-test") {
+    const cfg = loadGmailConfig({ configPath: opts.config || undefined });
+    const badge = opts.badge || "GREPOS";
+    const smokeBody = [
+      "# Reply 000: Gmail Smoke Test",
+      "",
+      "Status: DONE",
+      `- Badge: ${badge}`,
+      `- Timestamp: ${new Date().toISOString()}`,
+      "- Sent by `grepos gmail-test` via proxy-aware SMTPS.",
+    ].join("\n");
+    const res = await sendGmailReply(
+      {
+        badge,
+        replyFile: "000_gmail_smoke_test.reply.md",
+        content: smokeBody,
+      },
+      { config: cfg },
+    );
+    process.stdout.write(
+      [
+        `Sent Gmail smoke test (${res.transport})`,
+        `  to:      ${res.to}`,
+        `  subject: ${res.subject}`,
+        res.proxy ? `  proxy:   ${res.proxy}` : "  proxy:   direct",
+      ].join("\n") + "\n",
+    );
     return;
   }
 

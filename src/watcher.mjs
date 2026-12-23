@@ -22,6 +22,11 @@ import {
   saveMailboxState,
   sha256File,
 } from "./mailbox-core.mjs";
+import {
+  consumePreApprovedTask,
+  evaluateProgressGate,
+  recordProgressDispatch,
+} from "./progress-gate.mjs";
 
 const SKIP_ROOT_DIRS = new Set([".git", "node_modules", ".mailbox", ".agents", "dist", "build"]);
 const DEFAULT_DEBOUNCE_MS = 350;
@@ -354,6 +359,7 @@ export async function processWorkspaceTasks(workspaceDir, options = {}, runtime 
   const summary = {
     workspaceDir: path.resolve(workspaceDir),
     dispatched: [],
+    blocked: [],
     skipped: [],
     failed: [],
   };
@@ -432,6 +438,43 @@ export async function processWorkspaceTasks(workspaceDir, options = {}, runtime 
     const prompt = formatWakeupCommand(taskPath, replyPath);
 
     try {
+      // ProgressGate circuit breaker enforcement (honors MCP pre-approved SHA-256 to avoid double-counting)
+      const preCheck = consumePreApprovedTask(summary.workspaceDir, taskFile, digest);
+      let gate = null;
+      if (preCheck.circuitOpen) {
+        gate = evaluateProgressGate(summary.workspaceDir, taskFile, {
+          badge,
+          notifyFn: options.notifyFn,
+          disableNotifications: options.disableNotifications,
+          nowMs: options.nowMs,
+          minCooldownMs: options.minCooldownMs,
+        });
+      } else if (!preCheck.preApproved) {
+        gate = evaluateProgressGate(summary.workspaceDir, taskFile, {
+          badge,
+          notifyFn: options.notifyFn,
+          disableNotifications: options.disableNotifications,
+          nowMs: options.nowMs,
+          minCooldownMs: options.minCooldownMs,
+        });
+      }
+
+      if (gate && !gate.allowed) {
+        if (gate.code === "COOLDOWN") {
+          summary.skipped.push({ file: taskFile, reason: "cooldown", retryAfterMs: gate.retryAfterMs });
+          log(`[grepos watch] cooldown ${path.basename(summary.workspaceDir)}/.mailbox/${taskFile}: ${gate.reason}`);
+        } else {
+          summary.blocked.push({
+            workspace: path.basename(summary.workspaceDir),
+            file: taskFile,
+            code: gate.code,
+            reason: gate.reason,
+          });
+          log(`[grepos watch] CIRCUIT_OPEN ${path.basename(summary.workspaceDir)}/.mailbox/${taskFile}: ${gate.reason}`);
+        }
+        continue;
+      }
+
       const outcome = await dispatchTaskWakeup(
         {
           workspaceDir: summary.workspaceDir,
@@ -446,6 +489,13 @@ export async function processWorkspaceTasks(workspaceDir, options = {}, runtime 
       );
 
       if (outcome.ok) {
+        if (!preCheck.preApproved) {
+          recordProgressDispatch(summary.workspaceDir, {
+            taskFile,
+            snapshot: gate?.snapshot,
+            nowMs: options.nowMs ?? Date.now(),
+          });
+        }
         const refreshed = loadMailboxState(workspaceDir);
         refreshed.dispatchedTasks[taskFile] = {
           sha256: digest,
