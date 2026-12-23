@@ -36,7 +36,7 @@ Usage:
   grepos status [--root <grepos_root>] [--dir <path>] [--json]
   grepos watch --root <grepos_root> [--once] [--debounce <ms>] [--interval <ms>]
   grepos install-sidecar --root <grepos_root> [--id <sidecar_id>] [--config-dir <path>]
-  grepos sourcetree --root <grepos_root> [--bookmarks <path>] [--folder <name>] [--max-depth <n>]
+  grepos sourcetree --root <grepos_root> [--bookmarks <path>] [--folder <name>] [--max-depth <n>] [--force]
   grepos hook <session-start|pre-tool-use|post-tool-use|stop> [--badge <BADGE>] [--dir <path>]
 
 Commands:
@@ -62,6 +62,7 @@ Options:
   --bookmarks <PATH>  Override Sourcetree bookmarks.xml path.
   --folder <NAME>     Top-level Sourcetree folder name (default: grepos).
   --max-depth <N>     Maximum repo discovery depth for \`sourcetree\` (default: 3).
+  --force             Allow \`sourcetree\` to write bookmarks.xml even while SourceTree.exe is running.
   --json              Output machine-readable JSON for \`grepos status\`.
   -v, --version       Show CLI version.
   -h, --help          Show this help message.
@@ -75,6 +76,7 @@ function parseOptions(argv) {
     root: "",
     mode: "vendored",
     json: false,
+    force: false,
     forceAgents: false,
     architect: false,
     once: false,
@@ -136,6 +138,8 @@ function parseOptions(argv) {
       opts.maxDepth = Number(arg.slice("--max-depth=".length));
     } else if (arg === "--json") {
       opts.json = true;
+    } else if (arg === "--force") {
+      opts.force = true;
     } else if (arg === "--force-agents") {
       opts.forceAgents = true;
     } else if (arg === "--architect") {
@@ -294,7 +298,18 @@ async function main() {
       bookmarksPath: opts.bookmarks || undefined,
       folder: opts.folder || undefined,
       maxDepth: opts.maxDepth,
+      force: opts.force,
     });
+    if (res.action === "blocked-running") {
+      process.stderr.write(
+        [
+          "grepos sourcetree: blocked because SourceTree.exe is currently running.",
+          `  bookmarks: ${res.bookmarksPath} (left untouched; no backup created)`,
+          "  action:    Close SourceTree completely and re-run, or pass --force to write anyway.",
+        ].join("\n") + "\n",
+      );
+      process.exit(1);
+    }
     const lines = [
       `Sourcetree bookmark sync (${res.action})`,
       `  root:      ${res.rootDir}`,
@@ -305,7 +320,7 @@ async function main() {
     if (res.backupPath) lines.push(`  backup:    ${res.backupPath}`);
     if (res.sourcetreeRunning) {
       lines.push(
-        "  WARNING:   SourceTree.exe is currently running! Close SourceTree before re-running (or restart without saving changes) so its in-memory bookmark tree does not overwrite bookmarks.xml on exit.",
+        "  WARNING:   SourceTree.exe is currently running (--force used)! Close or restart SourceTree carefully so its in-memory bookmark tree does not overwrite bookmarks.xml on exit.",
       );
     }
     process.stdout.write(`${lines.join("\n")}\n`);

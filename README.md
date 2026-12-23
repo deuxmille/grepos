@@ -129,7 +129,7 @@ node path\to\grepos\bin\grepos.mjs sourcetree --root C:\grepos
 
 1. **Align Architect (Gemini Desktop)**: Open a Gemini Desktop conversation mounted on your workspace and send `读 .mailbox/ARCHITECT.md 就位`.
 2. **Dispatch (Gemini Desktop)**: Ask Gemini to write `C:\grepos\acme-shop\.mailbox\001_cart_fix.task.md`.
-3. **Auto-Wakeup (Antigravity Sidecar)**: `grepos watch` detects the new `.task.md` (SHA-256 deduplicated in `.mailbox/.state.json`), resolves the workspace's pinned `conversationId` (`.mailbox/.state.json` -> read-only local Antigravity index), and wakes it automatically via `agentapi send-message --as-user` (with `agy` CLI fallback). Set `{"wakeupMode": "notify"}` in `.mailbox/config.json` to switch a specific workspace back to Toast + clipboard manual confirmation.
+3. **Auto-Wakeup (Antigravity Sidecar)**: `grepos watch` detects the new `.task.md` (SHA-256 deduplicated in `.mailbox/.state.json`), resolves the workspace's pinned `conversationId` (`.mailbox/.state.json` -> read-only local Antigravity index), and wakes it automatically via `agentapi send-message --as-user` (with `agy` CLI fallback). In `.mailbox/config.json`, `wakeupMode` defaults to `"auto"`; set `"notify"`, `"confirm"`, or `"manual"` to switch a workspace to Toast + clipboard manual confirmation (**Fail-Closed**: any unrecognized `wakeupMode` value or malformed `.mailbox/config.json` automatically falls back to `"notify"`).
 4. **Notify Automatically (`PostToolUse` / `Stop` hook)**: The moment `001_cart_fix.reply.md` is written:
    - `grepos` archives `001_cart_fix.task.md` into `.mailbox/archive/` if still in top-level `.mailbox/`.
    - SHA-256 deduplication in `.mailbox/.state.json` guarantees each receipt notifies **exactly once**.
@@ -151,7 +151,7 @@ node path\to\grepos\bin\grepos.mjs sourcetree --root C:\grepos
 | `grepos status [--root <dir>] [--dir <path>] [--json]` | Summarizes pending `.task.md` and `.reply.md` files for one workspace or all direct child workspaces under `--root`. Never scans `.mailbox/archive/`. |
 | `grepos watch --root <dir> [--once] [--debounce <ms>] [--interval <ms>]` | Watches `<root>/*/.mailbox/*.task.md` with SHA-256 dedup and wakes matching Antigravity conversations via `agentapi` -> `agy` -> Toast fallback. |
 | `grepos install-sidecar --root <dir> [--id <id>] [--config-dir <path>]` | Generates `~/.gemini/config/sidecars/grepos-mailbox/sidecar.json` and backs up + merges `enabled: true` into `~/.gemini/config/config.json`. |
-| `grepos sourcetree --root <dir> [--bookmarks <path>] [--folder <name>] [--max-depth <n>]` | Discovers Git repos (depth `<= 3`) and idempotently merges a `grepos` `BookmarkFolderNode` into Sourcetree's `bookmarks.xml` after creating a timestamped `.bak`. |
+| `grepos sourcetree --root <dir> [--bookmarks <path>] [--folder <name>] [--max-depth <n>] [--force]` | Discovers Git repos (depth `<= 3`) and idempotently merges a `grepos` `BookmarkFolderNode` into Sourcetree's `bookmarks.xml` after creating a timestamped `.bak`. Refuses to write while `SourceTree.exe` is running unless `--force` is passed. |
 | `grepos hook <session-start\|pre-tool-use\|post-tool-use\|stop> [--badge <BADGE>]` | Executes a single Antigravity hook lifecycle event, records `conversationId` in `.mailbox/.state.json`, and emits strict protojson on `stdout`. |
 
 ### Hook Modes (`--mode`)

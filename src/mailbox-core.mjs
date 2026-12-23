@@ -234,9 +234,27 @@ export function saveMailboxState(workspaceDir, state) {
   saveStateToFile(stateFile, state);
 }
 
+const NOTIFY_WAKEUP_ALIASES = new Set(["notify", "confirm", "manual"]);
+
+/**
+ * Normalize `.mailbox/config.json` `wakeupMode` with Fail-Closed semantics:
+ * - Unconfigured (`undefined`, `null`, blank string) or `"auto"` -> `"auto"`
+ * - `"notify"`, `"confirm"`, `"manual"` -> `"notify"`
+ * - Any unknown string or non-string value -> Fail-Closed `"notify"`
+ */
+export function normalizeWakeupMode(raw) {
+  if (raw === undefined || raw === null) return "auto";
+  if (typeof raw !== "string") return "notify";
+  const normalized = raw.trim().toLowerCase();
+  if (!normalized || normalized === "auto") return "auto";
+  if (NOTIFY_WAKEUP_ALIASES.has(normalized)) return "notify";
+  return "notify";
+}
+
 /**
  * Read optional `.mailbox/config.json` for a workspace.
- * Defaults: `{ wakeupMode: "auto" }`.
+ * - Missing file -> defaults `{ wakeupMode: "auto" }`.
+ * - Existing file that fails JSON parsing or is not a plain object -> Fail-Closed `{ wakeupMode: "notify" }`.
  */
 export function readMailboxConfig(workspaceDir) {
   const { configFile } = getMailboxPaths(workspaceDir);
@@ -246,19 +264,24 @@ export function readMailboxConfig(workspaceDir) {
     conversationId: "",
     model: "",
   };
+  const failClosed = {
+    wakeupMode: "notify",
+    badge: "",
+    conversationId: "",
+    model: "",
+  };
+  if (!fs.existsSync(configFile)) return defaults;
   try {
-    if (!fs.existsSync(configFile)) return defaults;
     const parsed = JSON.parse(fs.readFileSync(configFile, "utf8"));
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return defaults;
-    const mode = String(parsed.wakeupMode || "auto").trim().toLowerCase();
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return failClosed;
     return {
-      wakeupMode: mode === "notify" ? "notify" : "auto",
+      wakeupMode: normalizeWakeupMode(parsed.wakeupMode),
       badge: typeof parsed.badge === "string" ? parsed.badge.trim() : "",
       conversationId: typeof parsed.conversationId === "string" ? parsed.conversationId.trim() : "",
       model: typeof parsed.model === "string" ? parsed.model.trim() : "",
     };
   } catch {
-    return defaults;
+    return failClosed;
   }
 }
 

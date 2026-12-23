@@ -1,6 +1,6 @@
 {
   "name": "grepos",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Zero-dependency asynchronous .mailbox/ workflow CLI and native Antigravity hooks kit for multi-repo Gemini Desktop + Antigravity orchestration.",
   "type": "module",
   "license": "MIT",

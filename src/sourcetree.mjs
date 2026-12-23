@@ -325,6 +325,18 @@ export function syncSourcetreeBookmarks(options = {}) {
     };
   }
 
+  if (sourcetreeRunning && !options.force) {
+    return {
+      rootDir,
+      folderName,
+      repos,
+      bookmarksPath,
+      backupPath: "",
+      action: "blocked-running",
+      sourcetreeRunning: true,
+    };
+  }
+
   const stamp = formatBackupTimestamp(options.now || new Date());
   const backupPath = `${bookmarksPath}.bak.${stamp}`;
   fs.copyFileSync(bookmarksPath, backupPath);

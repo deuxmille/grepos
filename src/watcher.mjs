@@ -15,6 +15,7 @@ import {
   getMailboxPaths,
   listMailboxItems,
   loadMailboxState,
+  normalizeWakeupMode,
   readMailboxConfig,
   resolveConversationId,
   sanitizeBadge,
@@ -191,7 +192,7 @@ export async function dispatchTaskWakeup(
   { workspaceDir, taskFile, taskPath, replyPath, badge, prompt, config },
   options = {},
 ) {
-  const wakeupMode = config?.wakeupMode || "auto";
+  const wakeupMode = normalizeWakeupMode(config?.wakeupMode);
   const effectiveBadge = sanitizeBadge(config?.badge || badge, workspaceDir);
   const notifyFn =
     options.disableNotifications || process.env.GREPOS_NO_NOTIFY === "1"

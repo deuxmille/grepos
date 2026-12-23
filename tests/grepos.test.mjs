@@ -16,7 +16,9 @@ import {
   formatWakeupCommand,
   handleReplies,
   loadMailboxState,
+  normalizeWakeupMode,
   pruneArchived,
+  readMailboxConfig,
   recordConversationId,
   resolveConversationId,
 } from "../src/mailbox-core.mjs";
@@ -707,11 +709,11 @@ test("sourcetree discovers repos up to depth 3, backs up bookmarks.xml, and idem
     const first = syncSourcetreeBookmarks({
       root,
       bookmarksPath,
-      checkRunningFn: () => true,
+      checkRunningFn: () => false,
       now: new Date(2026, 11, 23, 23, 50, 0),
     });
     assert.equal(first.action, "added");
-    assert.equal(first.sourcetreeRunning, true);
+    assert.equal(first.sourcetreeRunning, false);
     assert.equal(fs.existsSync(first.backupPath), true);
     assert.equal(fs.readFileSync(first.backupPath, "utf8"), originalXml);
 
@@ -742,6 +744,125 @@ test("sourcetree discovers repos up to depth 3, backs up bookmarks.xml, and idem
     );
     assert.equal(emptyMerged.action, "created");
     assert.match(emptyMerged.xml, /<\/ArrayOfTreeViewNode>/);
+  } finally {
+    rmDirSafe(tmp);
+  }
+});
+
+test("wakeupMode supports aliases and fails closed to notify on unknown values or malformed config", async () => {
+  assert.equal(normalizeWakeupMode(undefined), "auto");
+  assert.equal(normalizeWakeupMode(null), "auto");
+  assert.equal(normalizeWakeupMode(""), "auto");
+  assert.equal(normalizeWakeupMode("   "), "auto");
+  assert.equal(normalizeWakeupMode("AUTO"), "auto");
+  assert.equal(normalizeWakeupMode("notify"), "notify");
+  assert.equal(normalizeWakeupMode("NOTIFY"), "notify");
+  assert.equal(normalizeWakeupMode("confirm"), "notify");
+  assert.equal(normalizeWakeupMode(" Confirm "), "notify");
+  assert.equal(normalizeWakeupMode("manual"), "notify");
+  assert.equal(normalizeWakeupMode("MANUAL"), "notify");
+  assert.equal(normalizeWakeupMode("prompt"), "notify");
+  assert.equal(normalizeWakeupMode("off"), "notify");
+  assert.equal(normalizeWakeupMode(false), "notify");
+  assert.equal(normalizeWakeupMode(true), "notify");
+  assert.equal(normalizeWakeupMode(0), "notify");
+  assert.equal(normalizeWakeupMode({}), "notify");
+
+  const dir = makeTempDir("grepos-cfg-");
+  try {
+    const mb = path.join(dir, ".mailbox");
+    fs.mkdirSync(mb, { recursive: true });
+    const cfgPath = path.join(mb, "config.json");
+
+    // Missing config.json -> default "auto"
+    assert.equal(readMailboxConfig(dir).wakeupMode, "auto");
+
+    // Valid aliases
+    for (const alias of ["confirm", "manual", "NOTIFY", "prompt"]) {
+      fs.writeFileSync(cfgPath, JSON.stringify({ wakeupMode: alias }), "utf8");
+      assert.equal(readMailboxConfig(dir).wakeupMode, "notify", `Expected "${alias}" -> "notify"`);
+    }
+
+    // Malformed JSON -> Fail-Closed "notify"
+    fs.writeFileSync(cfgPath, "{ wakeupMode: broken json", "utf8");
+    assert.equal(readMailboxConfig(dir).wakeupMode, "notify");
+
+    // Non-object JSON -> Fail-Closed "notify"
+    for (const raw of ["[]", '"auto"', "null", "123"]) {
+      fs.writeFileSync(cfgPath, raw, "utf8");
+      assert.equal(readMailboxConfig(dir).wakeupMode, "notify", `Expected non-object ${raw} -> "notify"`);
+    }
+
+    // dispatchTaskWakeup itself also applies normalizeWakeupMode (aliases + Fail-Closed)
+    for (const rawMode of ["confirm", "manual", "prompt", false]) {
+      const notified = [];
+      const res = await dispatchTaskWakeup(
+        {
+          workspaceDir: dir,
+          taskFile: "001_safe.task.md",
+          taskPath: path.join(mb, "001_safe.task.md"),
+          replyPath: path.join(mb, "001_safe.reply.md"),
+          badge: "SAFE",
+          prompt: "run safe",
+          config: { wakeupMode: rawMode },
+        },
+        {
+          agentApi: { bin: "should-not-run", prefixArgs: [] },
+          execFileFn: async () => {
+            throw new Error(`agentapi must NOT run for wakeupMode=${String(rawMode)}`);
+          },
+          notifyFn: (evt) => notified.push(evt),
+        },
+      );
+      assert.equal(res.ok, true);
+      assert.equal(res.method, "notify");
+      assert.equal(notified.length, 1);
+    }
+  } finally {
+    rmDirSafe(dir);
+  }
+});
+
+test("syncSourcetreeBookmarks blocks when SourceTree.exe is running unless force=true", () => {
+  const tmp = makeTempDir("grepos-st-guard-");
+  try {
+    const root = path.join(tmp, "repos");
+    fs.mkdirSync(path.join(root, "acme-shop", ".git"), { recursive: true });
+
+    const originalXml = [
+      '<?xml version="1.0" encoding="utf-8"?>',
+      '<ArrayOfTreeViewNode xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">',
+      "</ArrayOfTreeViewNode>",
+    ].join("\r\n");
+    const bookmarksPath = path.join(tmp, "bookmarks.xml");
+    fs.writeFileSync(bookmarksPath, originalXml, "utf8");
+
+    // Default (force=false) while running -> blocked, untouched file, no .bak created
+    const blocked = syncSourcetreeBookmarks({
+      root,
+      bookmarksPath,
+      checkRunningFn: () => true,
+      now: new Date(2026, 11, 23, 23, 55, 0),
+    });
+    assert.equal(blocked.action, "blocked-running");
+    assert.equal(blocked.sourcetreeRunning, true);
+    assert.equal(blocked.backupPath, "");
+    assert.equal(fs.readFileSync(bookmarksPath, "utf8"), originalXml);
+    const bakFilesAfterBlock = fs.readdirSync(tmp).filter((f) => f.includes(".bak."));
+    assert.equal(bakFilesAfterBlock.length, 0);
+
+    // Explicit force=true while running -> creates backup and writes merged XML
+    const forced = syncSourcetreeBookmarks({
+      root,
+      bookmarksPath,
+      checkRunningFn: () => true,
+      force: true,
+      now: new Date(2026, 11, 23, 23, 56, 0),
+    });
+    assert.equal(forced.action, "added");
+    assert.equal(forced.sourcetreeRunning, true);
+    assert.equal(fs.existsSync(forced.backupPath), true);
+    assert.match(fs.readFileSync(bookmarksPath, "utf8"), /<Name>acme-shop<\/Name>/);
   } finally {
     rmDirSafe(tmp);
   }
