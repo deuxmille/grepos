@@ -892,7 +892,7 @@ test("syncSourcetreeBookmarks blocks when SourceTree.exe is running unless force
 // 3c. v0.3.0 ProgressGate, MCP stdio server, [BADGE] title matching, Gmail notify
 // ---------------------------------------------------------------------------
 
-test("ProgressGate blocks BLOCKED/NEEDS_HUMAN replies, retries, maxAutoRounds, no-progress, oscillation, and cooldown", async () => {
+test("ProgressGate allows unbounded forward progress with zero count caps while blocking BLOCKED_REPLY, NO_PROGRESS, A->B->C->A OSCILLATION, and 3s cooldown", async () => {
   const dir = makeTempDir("grepos-pg-");
   try {
     initWorkspace(dir, { badge: "ACME" });
@@ -900,23 +900,80 @@ test("ProgressGate blocks BLOCKED/NEEDS_HUMAN replies, retries, maxAutoRounds, n
     const toastCalls = [];
     const notifyFn = (evt) => toastCalls.push(evt);
 
-    // 1. Cooldown throttles temporarily without opening circuit
-    const snapA = { isGitRepo: true, headCommit: "aaa1111", shortHead: "aaa1111", workingTreeHash: "hashA", clean: true };
-    const snapB = { isGitRepo: true, headCommit: "bbb2222", shortHead: "bbb2222", workingTreeHash: "hashB", clean: false };
-    const snapC = { isGitRepo: true, headCommit: "ccc3333", shortHead: "ccc3333", workingTreeHash: "hashC", clean: false };
+    // Default cooldown is 3000ms and no count caps exist
+    assert.equal(readMailboxConfig(dir).minCooldownMs, 3000);
 
-    const g0 = evaluateProgressGate(dir, "001_first.task.md", { snapshot: snapA, nowMs: 1000, minCooldownMs: 15000, notifyFn });
+    const makeSnap = (id) => ({
+      isGitRepo: true,
+      headCommit: `commit_${id}`,
+      shortHead: `c_${id}`,
+      workingTreeHash: `tree_${id}`,
+      clean: false,
+    });
+
+    // 1. Default 3000ms cooldown throttles temporarily without opening circuit, then allows at >=3000ms
+    const snapA = makeSnap("A");
+    const snapB = makeSnap("B");
+    const snapC = makeSnap("C");
+
+    const g0 = evaluateProgressGate(dir, "001_first.task.md", { badge: "ACME", snapshot: snapA, nowMs: 1000, notifyFn });
     assert.equal(g0.allowed, true);
     recordProgressDispatch(dir, { taskFile: "001_first.task.md", snapshot: snapA, nowMs: 1000 });
 
-    const gCool = evaluateProgressGate(dir, "002_second.task.md", { snapshot: snapB, nowMs: 5000, minCooldownMs: 15000, notifyFn });
+    const gCool = evaluateProgressGate(dir, "002_second.task.md", { badge: "ACME", snapshot: snapB, nowMs: 2500, notifyFn });
     assert.equal(gCool.allowed, false);
     assert.equal(gCool.code, "COOLDOWN");
     assert.equal(gCool.status, "CLOSED");
     assert.equal(toastCalls.length, 0);
 
-    // 2. No-progress on retry of same numeric prefix 001_ -> opens circuit & notifies Toast once
-    const gNoProg = evaluateProgressGate(dir, "001_retry.task.md", { badge: "ACME", snapshot: snapA, nowMs: 20000, minCooldownMs: 0, notifyFn });
+    const gAfterCool = evaluateProgressGate(dir, "002_second.task.md", { badge: "ACME", snapshot: snapB, nowMs: 4000, notifyFn });
+    assert.equal(gAfterCool.allowed, true);
+
+    // 2. Unbounded forward progress: 12 consecutive advancing task prefixes (001_..012_) -> 100% ALLOWED
+    resetCircuit(dir, { nowMs: 10000 });
+    for (let i = 1; i <= 12; i += 1) {
+      const prefix = String(i).padStart(3, "0");
+      const snap = makeSnap(`seq_${i}`);
+      const verdict = evaluateProgressGate(dir, `${prefix}_milestone.task.md`, {
+        badge: "ACME",
+        snapshot: snap,
+        nowMs: 10000 + i * 4000,
+        notifyFn,
+      });
+      assert.equal(verdict.allowed, true, `Expected advancing prefix ${prefix}_ to be allowed`);
+      recordProgressDispatch(dir, {
+        taskFile: `${prefix}_milestone.task.md`,
+        snapshot: snap,
+        nowMs: 10000 + i * 4000,
+      });
+    }
+
+    // 3. Unbounded forward progress on SAME prefix (6 consecutive retries on 006_ with distinct snapshots) -> 100% ALLOWED
+    for (let r = 1; r <= 6; r += 1) {
+      const snap = makeSnap(`006_pass_${r}`);
+      const verdict = evaluateProgressGate(dir, `006_refine_pass_${r}.task.md`, {
+        badge: "ACME",
+        snapshot: snap,
+        nowMs: 100000 + r * 4000,
+        notifyFn,
+      });
+      assert.equal(verdict.allowed, true, `Expected forward-progress retry #${r} on 006_ to be allowed`);
+      recordProgressDispatch(dir, {
+        taskFile: `006_refine_pass_${r}.task.md`,
+        snapshot: snap,
+        nowMs: 100000 + r * 4000,
+      });
+    }
+    assert.equal(getCircuitStatus(dir).circuit.status, "CLOSED");
+
+    // 4. NO_PROGRESS on unchanged snapshot for same prefix -> trips OPEN & notifies Toast once
+    const stagnantSnap = makeSnap("006_pass_6");
+    const gNoProg = evaluateProgressGate(dir, "006_stagnant.task.md", {
+      badge: "ACME",
+      snapshot: stagnantSnap,
+      nowMs: 200000,
+      notifyFn,
+    });
     assert.equal(gNoProg.allowed, false);
     assert.equal(gNoProg.status, "OPEN");
     assert.equal(gNoProg.code, "NO_PROGRESS");
@@ -924,59 +981,65 @@ test("ProgressGate blocks BLOCKED/NEEDS_HUMAN replies, retries, maxAutoRounds, n
     assert.match(toastCalls[0].title, /\[ACME\] CIRCUIT_OPEN:/);
 
     // Repeated evaluation while OPEN must NOT spam another Toast
-    const gAlready = evaluateProgressGate(dir, "002_other.task.md", { snapshot: snapB, nowMs: 21000, minCooldownMs: 0, notifyFn });
+    const gAlready = evaluateProgressGate(dir, "007_other.task.md", {
+      badge: "ACME",
+      snapshot: snapB,
+      nowMs: 205000,
+      notifyFn,
+    });
     assert.equal(gAlready.code, "CIRCUIT_ALREADY_OPEN");
     assert.equal(toastCalls.length, 1);
 
-    // 3. Reset clears circuit -> A->B->A oscillation triggers OSCILLATION
-    resetCircuit(dir, { nowMs: 30000 });
+    // 5. Multi-step A -> B -> C -> A cycle triggers OSCILLATION
+    resetCircuit(dir, { nowMs: 300000 });
     assert.equal(getCircuitStatus(dir).circuit.status, "CLOSED");
-    fs.writeFileSync(path.join(mb, "config.json"), JSON.stringify({ maxTaskRetries: 5, maxAutoRounds: 10, minCooldownMs: 0 }), "utf8");
-    recordProgressDispatch(dir, { taskFile: "004_a.task.md", snapshot: snapA, nowMs: 30001 });
-    recordProgressDispatch(dir, { taskFile: "004_b.task.md", snapshot: snapB, nowMs: 30002 });
-    const gOsc = evaluateProgressGate(dir, "004_c.task.md", { snapshot: snapA, nowMs: 30003, notifyFn });
+    recordProgressDispatch(dir, { taskFile: "004_a.task.md", snapshot: snapA, nowMs: 300001 });
+    recordProgressDispatch(dir, { taskFile: "004_b.task.md", snapshot: snapB, nowMs: 305000 });
+    recordProgressDispatch(dir, { taskFile: "004_c.task.md", snapshot: snapC, nowMs: 310000 });
+    const gOsc = evaluateProgressGate(dir, "004_d.task.md", {
+      badge: "ACME",
+      snapshot: snapA,
+      nowMs: 315000,
+      notifyFn,
+    });
     assert.equal(gOsc.allowed, false);
     assert.equal(gOsc.status, "OPEN");
     assert.equal(gOsc.code, "OSCILLATION");
 
-    // 4. Same prefix retry limit > maxTaskRetries (default 2)
-    resetCircuit(dir, { nowMs: 40000 });
-    fs.writeFileSync(path.join(mb, "config.json"), JSON.stringify({ maxTaskRetries: 2, maxAutoRounds: 5, minCooldownMs: 0 }), "utf8");
-    recordProgressDispatch(dir, { taskFile: "005_try1.task.md", snapshot: snapA, nowMs: 40001 });
-    recordProgressDispatch(dir, { taskFile: "005_try2.task.md", snapshot: snapB, nowMs: 40002 });
-    const gRetry = evaluateProgressGate(dir, "005_try3.task.md", { snapshot: snapC, nowMs: 40003, notifyFn });
-    assert.equal(gRetry.allowed, false);
-    assert.equal(gRetry.code, "MAX_TASK_RETRIES");
-
-    // 5. maxAutoRounds breach & history cap (<= 10)
-    resetCircuit(dir, { nowMs: 50000 });
-    fs.writeFileSync(path.join(mb, "config.json"), JSON.stringify({ maxTaskRetries: 2, maxAutoRounds: 12, minCooldownMs: 0 }), "utf8");
-    for (let i = 1; i <= 12; i += 1) {
-      const prefix = String(i).padStart(3, "0");
+    // 6. History cap holds 50 entries cleanly across long runs
+    resetCircuit(dir, { nowMs: 400000 });
+    for (let i = 1; i <= 55; i += 1) {
       recordProgressDispatch(dir, {
-        taskFile: `${prefix}_step.task.md`,
-        snapshot: { isGitRepo: true, headCommit: `c${i}`, shortHead: `c${i}`, workingTreeHash: `h${i}`, clean: true },
-        nowMs: 50000 + i,
+        taskFile: `${String(i).padStart(3, "0")}_long.task.md`,
+        snapshot: makeSnap(`long_${i}`),
+        nowMs: 400000 + i * 4000,
       });
     }
-    assert.equal(getCircuitStatus(dir).circuit.history.length, 10, "history must be capped at 10 entries");
-    const gRounds = evaluateProgressGate(dir, "013_step.task.md", { snapshot: snapC, nowMs: 51000, notifyFn });
-    assert.equal(gRounds.allowed, false);
-    assert.equal(gRounds.code, "MAX_AUTO_ROUNDS");
+    assert.equal(getCircuitStatus(dir).circuit.history.length, 50, "history must cap at 50 entries");
 
-    // 6. Status: BLOCKED / NEEDS_HUMAN reply opens circuit until reset
-    resetCircuit(dir, { nowMs: 60000 });
+    // 7. Status: BLOCKED / NEEDS_HUMAN reply opens circuit until reset
+    resetCircuit(dir, { nowMs: 900000 });
     const blockedReplyPath = path.join(mb, "020_stuck.reply.md");
     fs.writeFileSync(blockedReplyPath, "# Reply\n\nStatus: NEEDS_HUMAN\nNeed approval\n", "utf8");
     const futureTime = new Date(Date.now() + 5000);
     fs.utimesSync(blockedReplyPath, futureTime, futureTime);
-    const gBlocked = evaluateProgressGate(dir, "021_next.task.md", { snapshot: snapA, nowMs: Date.now() + 6000, notifyFn });
+    const gBlocked = evaluateProgressGate(dir, "021_next.task.md", {
+      badge: "ACME",
+      snapshot: snapA,
+      nowMs: Date.now() + 6000,
+      notifyFn,
+    });
     assert.equal(gBlocked.allowed, false);
     assert.equal(gBlocked.code, "BLOCKED_REPLY");
 
     // Reset after blocked reply allows next dispatch cleanly
     resetCircuit(dir, { nowMs: Date.now() + 10000 });
-    const gAfterReset = evaluateProgressGate(dir, "021_next.task.md", { snapshot: snapA, nowMs: Date.now() + 11000, notifyFn });
+    const gAfterReset = evaluateProgressGate(dir, "021_next.task.md", {
+      badge: "ACME",
+      snapshot: snapA,
+      nowMs: Date.now() + 11000,
+      notifyFn,
+    });
     assert.equal(gAfterReset.allowed, true);
   } finally {
     rmDirSafe(dir);

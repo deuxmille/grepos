@@ -145,15 +145,14 @@ node path\to\grepos\bin\grepos.mjs sourcetree --root C:\grepos
 
 ## `ProgressGate` Circuit Breaker / 前向进度熔断器
 
-`grepos watch` enforces `ProgressGate` state persisted in `.mailbox/.state.json` (`circuit`):
+`grepos watch` enforces pure forward-progress & anti-oscillation semantics (**"if making forward progress, keep going; otherwise terminate"** — zero arbitrary turn or retry count caps) persisted in `.mailbox/.state.json` (`circuit`):
 
-| Trigger | Default Threshold (`.mailbox/config.json`) | Action |
+| Trigger | Rule | Action |
 | :--- | :--- | :--- |
-| Blocked Reply | Top-level `.reply.md` matches `Status: BLOCKED\|NEEDS_HUMAN` | Flip `circuit.status = "OPEN"` + one-time Toast |
-| Runaway Epoch | `epochDispatches >= maxAutoRounds` (`5`) | Flip `OPEN` until human reset |
-| Prefix Retry Limit | Same `NNN_` prefix retried `> maxTaskRetries` (`2`) | Flip `OPEN` |
-| No-Progress / A↔B Oscillation | Retry of same `NNN_` has unchanged `(HEAD, git status hash)` or matches an earlier state in `history` (last 10) | Flip `OPEN` (`NO_PROGRESS` / `OSCILLATION`) |
-| Dispatch Cooldown | Interval `< minCooldownMs` (`15000` ms) | Temporary throttle (`COOLDOWN`, keeps circuit `CLOSED`) |
+| Blocked Reply | Unreset top-level `.reply.md` matches `Status: BLOCKED\|NEEDS_HUMAN` | Flip `circuit.status = "OPEN"` + one-time Toast |
+| No-Progress (`NO_PROGRESS`) | Re-dispatch on same `NNN_` prefix has identical `(HEAD, git status hash)` to immediately preceding attempt | Flip `OPEN` until human reset |
+| State Oscillation (`OSCILLATION`) | Re-dispatch on same `NNN_` prefix reverts to any earlier snapshot in `history` (last `50` entries, catching `A → B → C → A` cycles) | Flip `OPEN` until human reset |
+| Dispatch Cooldown | Interval `< minCooldownMs` (default `3000` ms in `.mailbox/config.json`) | Temporary throttle (`COOLDOWN`, keeps circuit `CLOSED`) |
 
 Inspect or reset anytime with `grepos circuit --status --root C:\grepos` or `grepos circuit --reset --dir C:\grepos\acme-shop`.
 

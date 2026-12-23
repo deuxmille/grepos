@@ -338,12 +338,6 @@ export function normalizeWakeupMode(raw) {
   return "notify";
 }
 
-function parsePositiveInt(val, fallback) {
-  const n = Number(val);
-  if (!Number.isFinite(n) || n < 1) return fallback;
-  return Math.trunc(n);
-}
-
 function parseNonNegativeInt(val, fallback) {
   if (val === undefined || val === null || val === "") return fallback;
   const n = Number(val);
@@ -353,7 +347,7 @@ function parseNonNegativeInt(val, fallback) {
 
 /**
  * Read optional `.mailbox/config.json` for a workspace.
- * - Missing file -> defaults `{ wakeupMode: "auto", gmailFallback: true, maxTaskRetries: 2, maxAutoRounds: 5, minCooldownMs: 15000 }`.
+ * - Missing file -> defaults `{ wakeupMode: "auto", gmailFallback: true, minCooldownMs: 3000 }`.
  * - Existing file that fails JSON parsing or is not a plain object -> Fail-Closed `{ wakeupMode: "notify", gmailFallback: true }`.
  */
 export function readMailboxConfig(workspaceDir) {
@@ -365,9 +359,7 @@ export function readMailboxConfig(workspaceDir) {
     conversationId: "",
     sessionName: "",
     model: "",
-    maxTaskRetries: 2,
-    maxAutoRounds: 5,
-    minCooldownMs: 15000,
+    minCooldownMs: 3000,
   };
   const failClosed = {
     ...defaults,
@@ -385,8 +377,6 @@ export function readMailboxConfig(workspaceDir) {
       conversationId: typeof parsed.conversationId === "string" ? parsed.conversationId.trim() : "",
       sessionName: typeof parsed.sessionName === "string" ? parsed.sessionName.trim() : "",
       model: typeof parsed.model === "string" ? parsed.model.trim() : "",
-      maxTaskRetries: parsePositiveInt(parsed.maxTaskRetries, defaults.maxTaskRetries),
-      maxAutoRounds: parsePositiveInt(parsed.maxAutoRounds, defaults.maxAutoRounds),
       minCooldownMs: parseNonNegativeInt(parsed.minCooldownMs, defaults.minCooldownMs),
     };
   } catch {

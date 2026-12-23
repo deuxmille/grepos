@@ -177,12 +177,20 @@ function formatCircuitTable(entries) {
   const rows = entries.map((e) => ({
     workspace: e.name,
     status: e.circuit.status,
-    epoch: `${e.circuit.epochDispatches}/${e.thresholds.maxAutoRounds}`,
-    retries: String(Object.keys(e.circuit.taskRetries || {}).length),
+    dispatches: String(e.circuit.epochDispatches),
+    history: `${e.circuit.history.length}/${e.thresholds.maxHistoryEntries}`,
+    cooldown: `${e.thresholds.minCooldownMs}ms`,
     reason: e.circuit.reason || "-",
   }));
-  const headers = { workspace: "Workspace", status: "Circuit", epoch: "Epoch", retries: "Tracked", reason: "Reason" };
-  const cols = ["workspace", "status", "epoch", "retries", "reason"];
+  const headers = {
+    workspace: "Workspace",
+    status: "Circuit",
+    dispatches: "Dispatches",
+    history: "History",
+    cooldown: "Cooldown",
+    reason: "Reason",
+  };
+  const cols = ["workspace", "status", "dispatches", "history", "cooldown", "reason"];
   const widths = {};
   for (const col of cols) {
     widths[col] = Math.max(headers[col].length, ...rows.map((r) => r[col].length));

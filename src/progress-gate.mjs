@@ -1,9 +1,10 @@
 /**
  * ProgressGate — deterministic forward-progress circuit breaker for `.mailbox/`.
  *
- * Persists `circuit` state inside `.mailbox/.state.json` and prevents infinite
- * retries, stagnant no-progress loops, A<->B state oscillations, and runaway
- * automated dispatch epochs.
+ * Enforces "if making forward progress, keep going; otherwise terminate":
+ * persists `circuit` state inside `.mailbox/.state.json` and trips `OPEN` ONLY
+ * on `BLOCKED_REPLY`, `NO_PROGRESS`, or multi-step state `OSCILLATION` (never
+ * on arbitrary turn or retry count caps).
  */
 
 import crypto from "node:crypto";
@@ -20,7 +21,7 @@ import {
   saveMailboxState,
 } from "./mailbox-core.mjs";
 
-const MAX_HISTORY_ENTRIES = 10;
+const MAX_HISTORY_ENTRIES = 50;
 const BLOCKED_STATUS_RE = /Status\s*:\s*(?:BLOCKED|NEEDS_HUMAN)\b/i;
 
 export function defaultCircuitState() {
@@ -206,9 +207,8 @@ export function getCircuitStatus(workspaceDir) {
     name: path.basename(path.resolve(workspaceDir)),
     circuit,
     thresholds: {
-      maxTaskRetries: config.maxTaskRetries,
-      maxAutoRounds: config.maxAutoRounds,
       minCooldownMs: config.minCooldownMs,
+      maxHistoryEntries: MAX_HISTORY_ENTRIES,
     },
   };
 }
@@ -301,31 +301,9 @@ export function evaluateProgressGate(workspaceDir, taskFile, options = {}) {
     return trip("BLOCKED_REPLY", `Reply ${blockedReply.file} reported ${blockedReply.match}`);
   }
 
-  // 2. Max consecutive automated dispatches in current epoch
-  const maxAutoRounds = Number.isFinite(options.maxAutoRounds)
-    ? options.maxAutoRounds
-    : config.maxAutoRounds;
-  if (circuit.epochDispatches >= maxAutoRounds) {
-    return trip(
-      "MAX_AUTO_ROUNDS",
-      `Reached maxAutoRounds (${circuit.epochDispatches}/${maxAutoRounds}) without human reset`,
-    );
-  }
-
-  // 3. Same numeric task prefix retry limit
-  const maxTaskRetries = Number.isFinite(options.maxTaskRetries)
-    ? options.maxTaskRetries
-    : config.maxTaskRetries;
-  const prevRetries = prefix ? Number(circuit.taskRetries[prefix] || 0) : 0;
-  if (prefix && prevRetries >= maxTaskRetries) {
-    return trip(
-      "MAX_TASK_RETRIES",
-      `Task prefix ${prefix}_ exceeded maxTaskRetries (${prevRetries + 1} > ${maxTaskRetries})`,
-    );
-  }
-
-  // 4. No-progress / A<->B oscillation check on git snapshot
-  if (prefix && prevRetries > 0 && snapshot.isGitRepo && (snapshot.headCommit || snapshot.workingTreeHash)) {
+  // 2. No-progress / multi-step oscillation check on git snapshot for same task prefix
+  // (No arbitrary count caps: if each attempt makes forward progress, keep going.)
+  if (prefix && snapshot.isGitRepo && (snapshot.headCommit || snapshot.workingTreeHash)) {
     const samePrefixHistory = circuit.history.filter(
       (h) => h && h.prefix === prefix && (h.headCommit || h.workingTreeHash),
     );
@@ -348,13 +326,13 @@ export function evaluateProgressGate(workspaceDir, taskFile, options = {}) {
       if (earlierMatch) {
         return trip(
           "OSCILLATION",
-          `A<->B state oscillation detected for task prefix ${prefix}_ (reverted to snapshot ${snapshot.shortHead || "HEAD"})`,
+          `State oscillation detected for task prefix ${prefix}_ (reverted to earlier snapshot ${snapshot.shortHead || "HEAD"})`,
         );
       }
     }
   }
 
-  // 5. Minimum cooldown throttle (non-tripping)
+  // 3. Minimum cooldown throttle (non-tripping, default 3000ms)
   const minCooldownMs = Number.isFinite(options.minCooldownMs)
     ? options.minCooldownMs
     : config.minCooldownMs;
@@ -386,7 +364,7 @@ export function evaluateProgressGate(workspaceDir, taskFile, options = {}) {
 }
 
 /**
- * Record an approved dispatch in `.mailbox/.state.json` (history capped at 10).
+ * Record an approved dispatch in `.mailbox/.state.json` (history capped at 50).
  */
 export function recordProgressDispatch(
   workspaceDir,
