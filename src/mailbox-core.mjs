@@ -11,7 +11,6 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { dispatchGmailReplyDetached, isGmailAutoSendEnabled } from "./gmail-notify.mjs";
 
 const STATE_FILE_NAME = ".state.json";
 const CONFIG_FILE_NAME = "config.json";
@@ -49,10 +48,75 @@ export function formatReviewCommand(badge, replyFileName) {
   return `看信：[${cleanBadge}] 已完成回单 ${cleanFile}，请审阅并归档。`;
 }
 
-export function formatWakeupCommand(taskFilePath, replyFilePath) {
+export const GMAIL_SENT_MARKER_RE = /^Gmail\s*:\s*SENT\b/im;
+const REPLY_STATUS_RE = /Status\s*:\s*(DONE|BLOCKED|NEEDS_HUMAN|[A-Za-z0-9_-]+)/i;
+
+export function extractReplyStatus(content) {
+  const m = REPLY_STATUS_RE.exec(String(content || ""));
+  if (!m || !m[1]) return "DONE";
+  const upper = m[1].toUpperCase();
+  if (upper === "BLOCKED" || upper === "NEEDS_HUMAN") return "BLOCKED";
+  return upper;
+}
+
+export function formatGmailReplySubject(badge, replyFileName, status = "DONE") {
+  const cleanBadge = sanitizeBadge(badge);
+  const cleanFile = path.basename(String(replyFileName || "reply.md").trim());
+  const cleanStatus = String(status || "DONE").trim().toUpperCase() || "DONE";
+  return `[GREPOS-REPLY] [${cleanBadge}] ${cleanFile} | Status=${cleanStatus}`;
+}
+
+/**
+ * Resolve the effective workspace badge:
+ * 1. Explicit badge argument (or `.mailbox/config.json` `badge`)
+ * 2. `--badge <BADGE>` recorded in `.agents/hooks.json`
+ * 3. Sanitized uppercased folder basename
+ */
+export function readWorkspaceBadge(workspaceDir, explicitBadge = "") {
+  if (explicitBadge && String(explicitBadge).trim()) {
+    return sanitizeBadge(explicitBadge, workspaceDir);
+  }
+  const rootDir = path.resolve(workspaceDir || process.cwd());
+  const cfg = readMailboxConfig(rootDir);
+  if (cfg.badge) return sanitizeBadge(cfg.badge, rootDir);
+
+  const hooksPath = path.join(rootDir, ".agents", "hooks.json");
+  try {
+    if (fs.existsSync(hooksPath)) {
+      const raw = fs.readFileSync(hooksPath, "utf8");
+      const m = /--badge\s+([A-Za-z0-9._-]+)/.exec(raw);
+      if (m && m[1]) return sanitizeBadge(m[1], rootDir);
+    }
+  } catch {
+    // fallback to folder name
+  }
+  return sanitizeBadge(path.basename(rootDir).toUpperCase(), rootDir);
+}
+
+export function formatWakeupCommand(taskFilePath, replyFilePath, options = {}) {
   const taskPath = path.resolve(String(taskFilePath || ""));
   const replyPath = path.resolve(String(replyFilePath || ""));
-  return `请严格阅读并执行 ${taskPath}，完成后写入 <=30 行 ${replyPath} 并归档任务单。`;
+  const gmailFallback = options.gmailFallback !== false;
+  if (!gmailFallback) {
+    return `请严格阅读并执行 ${taskPath}，完成后写入 <=30 行 ${replyPath} 并归档任务单。`;
+  }
+  const inferredWs = path.dirname(path.dirname(taskPath));
+  const badge = sanitizeBadge(options.badge || readWorkspaceBadge(inferredWs), inferredWs);
+  const replyName = path.basename(replyPath);
+  return (
+    `请严格阅读并执行 ${taskPath}，完成后写入 <=30 行 ${replyPath}（含 Status: DONE|BLOCKED 与 Gmail: SENT）并归档任务单；` +
+    `并用内置 Gmail 工具将回执全文以纯文本发给自己邮箱，标题严格为 [GREPOS-REPLY] [${badge}] ${replyName} | Status=<DONE|BLOCKED>。`
+  );
+}
+
+export function buildGmailReminderInstruction({ replyFile, subject }) {
+  const cleanFile = path.basename(String(replyFile || "").trim());
+  return (
+    `[grepos gmail-gatekeeper] Top-level receipt .mailbox/${cleanFile} has not been emailed yet. ` +
+    `Before finishing this turn: (1) use your built-in Gmail tool to send the full <=30-line text of .mailbox/${cleanFile} ` +
+    `as a plain-text self-to-self email to the authenticated user's own Gmail address with exact subject "${subject}"; ` +
+    `(2) append a line "Gmail: SENT" to .mailbox/${cleanFile}.`
+  );
 }
 
 /**
@@ -171,7 +235,7 @@ function defaultState() {
     conversationUpdatedAt: "",
     notifiedReplies: {},
     dispatchedTasks: {},
-    emailedReplies: {},
+    gmailRemindedReplies: {},
     circuit: {
       status: "CLOSED",
       reason: "",
@@ -182,7 +246,6 @@ function defaultState() {
       history: [],
       resetAtMs: 0,
       notifiedOpenedAt: "",
-      preApprovedTasks: {},
     },
   };
 }
@@ -208,9 +271,11 @@ function loadStateFromFile(stateFile) {
             parsed.dispatchedTasks && typeof parsed.dispatchedTasks === "object"
               ? { ...parsed.dispatchedTasks }
               : {},
-          emailedReplies:
-            parsed.emailedReplies && typeof parsed.emailedReplies === "object"
-              ? { ...parsed.emailedReplies }
+          gmailRemindedReplies:
+            parsed.gmailRemindedReplies &&
+            typeof parsed.gmailRemindedReplies === "object" &&
+            !Array.isArray(parsed.gmailRemindedReplies)
+              ? { ...parsed.gmailRemindedReplies }
               : {},
           circuit:
             parsed.circuit && typeof parsed.circuit === "object" && !Array.isArray(parsed.circuit)
@@ -288,13 +353,14 @@ function parseNonNegativeInt(val, fallback) {
 
 /**
  * Read optional `.mailbox/config.json` for a workspace.
- * - Missing file -> defaults `{ wakeupMode: "auto", maxTaskRetries: 2, maxAutoRounds: 5, minCooldownMs: 15000 }`.
- * - Existing file that fails JSON parsing or is not a plain object -> Fail-Closed `{ wakeupMode: "notify" }`.
+ * - Missing file -> defaults `{ wakeupMode: "auto", gmailFallback: true, maxTaskRetries: 2, maxAutoRounds: 5, minCooldownMs: 15000 }`.
+ * - Existing file that fails JSON parsing or is not a plain object -> Fail-Closed `{ wakeupMode: "notify", gmailFallback: true }`.
  */
 export function readMailboxConfig(workspaceDir) {
   const { configFile } = getMailboxPaths(workspaceDir);
   const defaults = {
     wakeupMode: "auto",
+    gmailFallback: true,
     badge: "",
     conversationId: "",
     sessionName: "",
@@ -306,6 +372,7 @@ export function readMailboxConfig(workspaceDir) {
   const failClosed = {
     ...defaults,
     wakeupMode: "notify",
+    gmailFallback: true,
   };
   if (!fs.existsSync(configFile)) return defaults;
   try {
@@ -313,6 +380,7 @@ export function readMailboxConfig(workspaceDir) {
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return failClosed;
     return {
       wakeupMode: normalizeWakeupMode(parsed.wakeupMode),
+      gmailFallback: parsed.gmailFallback === false ? false : true,
       badge: typeof parsed.badge === "string" ? parsed.badge.trim() : "",
       conversationId: typeof parsed.conversationId === "string" ? parsed.conversationId.trim() : "",
       sessionName: typeof parsed.sessionName === "string" ? parsed.sessionName.trim() : "",
@@ -775,7 +843,6 @@ export function handleReplies(workspaceDir, options = {}) {
   const result = {
     badge,
     notified: [],
-    emailed: [],
     skipped: [],
     archivedTasks: [],
   };
@@ -785,10 +852,6 @@ export function handleReplies(workspaceDir, options = {}) {
 
   const state = loadStateFromFile(stateFile);
   let stateDirty = false;
-  const gmailEnabled =
-    !options.disableEmail &&
-    process.env.GREPOS_NO_EMAIL !== "1" &&
-    (typeof options.emailFn === "function" || isGmailAutoSendEnabled({ configPath: options.gmailConfigPath }));
 
   // Prune stale state keys for replies that have already been removed/archived
   const activeReplySet = new Set(replies);
@@ -798,9 +861,9 @@ export function handleReplies(workspaceDir, options = {}) {
       stateDirty = true;
     }
   }
-  for (const key of Object.keys(state.emailedReplies)) {
+  for (const key of Object.keys(state.gmailRemindedReplies)) {
     if (!activeReplySet.has(key)) {
-      delete state.emailedReplies[key];
+      delete state.gmailRemindedReplies[key];
       stateDirty = true;
     }
   }
@@ -820,27 +883,16 @@ export function handleReplies(workspaceDir, options = {}) {
     const prev = state.notifiedReplies[replyFile];
     if (prev && prev.sha256 === digest) {
       result.skipped.push(replyFile);
-    } else {
-      const command = formatReviewCommand(badge, replyFile);
-      state.notifiedReplies[replyFile] = {
-        sha256: digest,
-        notifiedAt: new Date().toISOString(),
-      };
-      stateDirty = true;
-      result.notified.push({ file: replyFile, sha256: digest, command });
+      continue;
     }
 
-    if (gmailEnabled) {
-      const prevEmail = state.emailedReplies[replyFile];
-      if (!prevEmail || prevEmail.sha256 !== digest) {
-        state.emailedReplies[replyFile] = {
-          sha256: digest,
-          sentAt: new Date().toISOString(),
-        };
-        stateDirty = true;
-        result.emailed.push({ file: replyFile, sha256: digest, fullPath });
-      }
-    }
+    const command = formatReviewCommand(badge, replyFile);
+    state.notifiedReplies[replyFile] = {
+      sha256: digest,
+      notifiedAt: new Date().toISOString(),
+    };
+    stateDirty = true;
+    result.notified.push({ file: replyFile, sha256: digest, command });
   }
 
   if (stateDirty) {
@@ -863,24 +915,86 @@ export function handleReplies(workspaceDir, options = {}) {
     }
   }
 
-  if (gmailEnabled && result.emailed.length > 0) {
-    for (const item of result.emailed) {
-      try {
-        if (typeof options.emailFn === "function") {
-          options.emailFn({
-            badge,
-            file: item.file,
-            replyPath: item.fullPath,
-            sha256: item.sha256,
-          });
-        } else {
-          dispatchGmailReplyDetached({ badge, replyPath: item.fullPath });
-        }
-      } catch {
-        // Detached email errors must never fail the hook
-      }
+  return result;
+}
+
+/**
+ * Find top-level `.mailbox/*.reply.md` files (never scanning `archive/`) that:
+ * - belong to a workspace with `config.gmailFallback !== false`,
+ * - are at least `minAgeMs` old,
+ * - do NOT already contain `Gmail: SENT`, and
+ * - have not already been reminded for their current SHA-256 in `.state.json`.
+ */
+export function findUnemailedReplies(workspaceDir, options = {}) {
+  const cfg = readMailboxConfig(workspaceDir);
+  if (cfg.gmailFallback === false) return [];
+
+  const { mailboxDir, stateFile } = getMailboxPaths(workspaceDir);
+  const { exists, replies } = listMailboxItems(workspaceDir);
+  if (!exists || replies.length === 0) return [];
+
+  const state = loadStateFromFile(stateFile);
+  let stateDirty = false;
+  const activeReplySet = new Set(replies);
+  for (const key of Object.keys(state.gmailRemindedReplies)) {
+    if (!activeReplySet.has(key)) {
+      delete state.gmailRemindedReplies[key];
+      stateDirty = true;
     }
   }
+  if (stateDirty) {
+    saveStateToFile(stateFile, state);
+  }
 
-  return result;
+  const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
+  const minAgeMs = Number.isFinite(options.minAgeMs) ? Math.max(0, options.minAgeMs) : 0;
+  const effectiveBadge = readWorkspaceBadge(workspaceDir, options.badge || cfg.badge);
+  const pending = [];
+
+  for (const replyFile of replies) {
+    const fullPath = path.join(mailboxDir, replyFile);
+    let stat;
+    let content;
+    let digest;
+    try {
+      stat = fs.statSync(fullPath);
+      if (!stat.isFile() || stat.size === 0) continue;
+      if (minAgeMs > 0 && nowMs - stat.mtimeMs < minAgeMs) continue;
+      const buf = fs.readFileSync(fullPath);
+      digest = crypto.createHash("sha256").update(buf).digest("hex");
+      content = buf.toString("utf8");
+    } catch {
+      continue;
+    }
+
+    if (GMAIL_SENT_MARKER_RE.test(content)) continue;
+    if (state.gmailRemindedReplies[replyFile] === digest) continue;
+
+    const status = extractReplyStatus(content);
+    const subject = formatGmailReplySubject(effectiveBadge, replyFile, status);
+    pending.push({
+      file: replyFile,
+      fullPath,
+      sha256: digest,
+      status,
+      subject,
+      badge: effectiveBadge,
+      mtimeMs: stat.mtimeMs,
+    });
+  }
+
+  return pending;
+}
+
+/**
+ * One-shot anti-loop lock: persist `state.gmailRemindedReplies[replyFile] = sha256`
+ * BEFORE returning a Stop continuation or dispatching a Sidecar backfill prompt.
+ */
+export function claimGmailReminderOnce(workspaceDir, replyFile, sha256) {
+  const { stateFile } = getMailboxPaths(workspaceDir);
+  const state = loadStateFromFile(stateFile);
+  const cleanFile = path.basename(String(replyFile || "").trim());
+  state.gmailRemindedReplies[cleanFile] = String(sha256 || "");
+  saveStateToFile(stateFile, state);
+  return state.gmailRemindedReplies;
 }

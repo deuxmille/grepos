@@ -1,7 +1,7 @@
 {
   "name": "grepos",
-  "version": "0.3.0",
-  "description": "Zero-dependency asynchronous .mailbox/ workflow CLI, native Antigravity hooks, ProgressGate circuit breaker, stdio MCP server, and Gmail fallback.",
+  "version": "0.3.1",
+  "description": "Zero-dependency asynchronous .mailbox/ workflow CLI, native Antigravity hooks, Sidecar auto-wakeup, ProgressGate circuit breaker, and native OAuth Gmail auto-reply.",
   "type": "module",
   "license": "MIT",
   "engines": {
@@ -20,8 +20,6 @@
     "./status": "./src/status.mjs",
     "./watcher": "./src/watcher.mjs",
     "./sidecar": "./src/sidecar.mjs",
-    "./mcp-server": "./src/mcp-server.mjs",
-    "./gmail-notify": "./src/gmail-notify.mjs",
     "./sourcetree": "./src/sourcetree.mjs"
   },
   "files": [

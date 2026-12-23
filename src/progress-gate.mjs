@@ -34,7 +34,6 @@ export function defaultCircuitState() {
     history: [],
     resetAtMs: 0,
     notifiedOpenedAt: "",
-    preApprovedTasks: {},
   };
 }
 
@@ -47,12 +46,6 @@ export function normalizeCircuitState(raw) {
       ? { ...raw.taskRetries }
       : {};
   const history = Array.isArray(raw.history) ? raw.history.slice(-MAX_HISTORY_ENTRIES) : [];
-  const preApprovedTasks =
-    raw.preApprovedTasks &&
-    typeof raw.preApprovedTasks === "object" &&
-    !Array.isArray(raw.preApprovedTasks)
-      ? { ...raw.preApprovedTasks }
-      : {};
   return {
     ...base,
     status,
@@ -70,7 +63,6 @@ export function normalizeCircuitState(raw) {
       ? Math.max(0, Math.trunc(Number(raw.resetAtMs)))
       : 0,
     notifiedOpenedAt: typeof raw.notifiedOpenedAt === "string" ? raw.notifiedOpenedAt : "",
-    preApprovedTasks,
   };
 }
 
@@ -398,7 +390,7 @@ export function evaluateProgressGate(workspaceDir, taskFile, options = {}) {
  */
 export function recordProgressDispatch(
   workspaceDir,
-  { taskFile, snapshot, nowMs = Date.now(), preApprovedSha256 = "" },
+  { taskFile, snapshot, nowMs = Date.now() },
 ) {
   const state = loadMailboxState(workspaceDir);
   const circuit = normalizeCircuitState(state.circuit);
@@ -420,37 +412,10 @@ export function recordProgressDispatch(
   if (circuit.history.length > MAX_HISTORY_ENTRIES) {
     circuit.history = circuit.history.slice(-MAX_HISTORY_ENTRIES);
   }
-  if (preApprovedSha256) {
-    circuit.preApprovedTasks[path.basename(String(taskFile || ""))] = {
-      sha256: preApprovedSha256,
-      approvedAtMs: nowMs,
-    };
-  }
 
   state.circuit = circuit;
   saveMailboxState(workspaceDir, state);
   return circuit;
-}
-
-/**
- * Consume an MCP pre-approval token if the exact file SHA-256 was already
- * validated and recorded by `grepos_dispatch_task`.
- */
-export function consumePreApprovedTask(workspaceDir, taskFile, sha256) {
-  const base = path.basename(String(taskFile || ""));
-  const state = loadMailboxState(workspaceDir);
-  const circuit = normalizeCircuitState(state.circuit);
-  if (circuit.status === "OPEN") {
-    return { preApproved: false, circuitOpen: true, circuit };
-  }
-  const entry = circuit.preApprovedTasks[base];
-  if (entry && entry.sha256 === sha256) {
-    delete circuit.preApprovedTasks[base];
-    state.circuit = circuit;
-    saveMailboxState(workspaceDir, state);
-    return { preApproved: true, circuitOpen: false, circuit };
-  }
-  return { preApproved: false, circuitOpen: false, circuit };
 }
 
 /**

@@ -12,9 +12,13 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { evaluateToolCall } from "./safety-guard.mjs";
 import {
+  buildGmailReminderInstruction,
+  claimGmailReminderOnce,
+  findUnemailedReplies,
   handleReplies,
   listMailboxItems,
   pruneArchived,
+  readMailboxConfig,
   recordConversationId,
   sanitizeBadge,
 } from "./mailbox-core.mjs";
@@ -144,12 +148,40 @@ export function processHookEvent(eventArg, payload = {}, options = {}) {
   }
 
   if (eventName === "Stop") {
+    const cfg = readMailboxConfig(workspaceDir);
+    const effectiveBadge = sanitizeBadge(cfg.badge || badge, workspaceDir);
     handleReplies(workspaceDir, {
-      badge,
+      badge: effectiveBadge,
       notifyFn: options.notifyFn,
       disableNotifications: options.disableNotifications,
     });
-    return { decision: "" };
+
+    const termReason = String(payload?.terminationReason || "").trim().toUpperCase();
+    const normalCompletion = !termReason || termReason === "NO_TOOL_CALL" || termReason === "TERMINAL_STEP_TYPE";
+    if (!normalCompletion || payload?.continuationActive === true || cfg.gmailFallback === false) {
+      return { decision: "" };
+    }
+
+    const unemailed = findUnemailedReplies(workspaceDir, {
+      badge: effectiveBadge,
+      minAgeMs: 0,
+      nowMs: options.nowMs,
+    });
+    if (unemailed.length === 0) {
+      return { decision: "" };
+    }
+
+    // One-shot anti-loop lock: persist SHA-256 BEFORE returning decision: "continue"
+    const instructions = [];
+    for (const item of unemailed) {
+      claimGmailReminderOnce(workspaceDir, item.file, item.sha256);
+      instructions.push(buildGmailReminderInstruction({ replyFile: item.file, subject: item.subject }));
+    }
+
+    return {
+      decision: "continue",
+      reason: instructions.join("\n"),
+    };
   }
 
   return {};

@@ -10,20 +10,23 @@ import os from "node:os";
 import path from "node:path";
 import { execFile, spawn } from "node:child_process";
 import {
+  buildGmailReminderInstruction,
+  claimGmailReminderOnce,
   dispatchNotification,
+  findUnemailedReplies,
   formatWakeupCommand,
   getMailboxPaths,
   listMailboxItems,
   loadMailboxState,
   normalizeWakeupMode,
   readMailboxConfig,
+  readWorkspaceBadge,
   resolveConversationId,
   sanitizeBadge,
   saveMailboxState,
   sha256File,
 } from "./mailbox-core.mjs";
 import {
-  consumePreApprovedTask,
   evaluateProgressGate,
   recordProgressDispatch,
 } from "./progress-gate.mjs";
@@ -31,6 +34,7 @@ import {
 const SKIP_ROOT_DIRS = new Set([".git", "node_modules", ".mailbox", ".agents", "dist", "build"]);
 const DEFAULT_DEBOUNCE_MS = 350;
 const DEFAULT_SWEEP_MS = 5000;
+const DEFAULT_REPLY_BACKFILL_MIN_AGE_MS = 15000;
 const FAILED_RETRY_COOLDOWN_MS = 15000;
 
 function execFileAsync(file, args, options = {}) {
@@ -382,7 +386,7 @@ export async function processWorkspaceTasks(workspaceDir, options = {}, runtime 
   }
 
   const config = readMailboxConfig(workspaceDir);
-  const badge = sanitizeBadge(config.badge || options.badge, workspaceDir);
+  const badge = readWorkspaceBadge(workspaceDir, config.badge || options.badge);
   const log = typeof options.logger === "function" ? options.logger : () => {};
 
   for (const taskFile of tasks) {
@@ -435,31 +439,21 @@ export async function processWorkspaceTasks(workspaceDir, options = {}, runtime 
     }
 
     if (runtime?.inFlight) runtime.inFlight.add(dedupeKey);
-    const prompt = formatWakeupCommand(taskPath, replyPath);
+    const prompt = formatWakeupCommand(taskPath, replyPath, {
+      badge,
+      gmailFallback: config.gmailFallback,
+    });
 
     try {
-      // ProgressGate circuit breaker enforcement (honors MCP pre-approved SHA-256 to avoid double-counting)
-      const preCheck = consumePreApprovedTask(summary.workspaceDir, taskFile, digest);
-      let gate = null;
-      if (preCheck.circuitOpen) {
-        gate = evaluateProgressGate(summary.workspaceDir, taskFile, {
-          badge,
-          notifyFn: options.notifyFn,
-          disableNotifications: options.disableNotifications,
-          nowMs: options.nowMs,
-          minCooldownMs: options.minCooldownMs,
-        });
-      } else if (!preCheck.preApproved) {
-        gate = evaluateProgressGate(summary.workspaceDir, taskFile, {
-          badge,
-          notifyFn: options.notifyFn,
-          disableNotifications: options.disableNotifications,
-          nowMs: options.nowMs,
-          minCooldownMs: options.minCooldownMs,
-        });
-      }
+      const gate = evaluateProgressGate(summary.workspaceDir, taskFile, {
+        badge,
+        notifyFn: options.notifyFn,
+        disableNotifications: options.disableNotifications,
+        nowMs: options.nowMs,
+        minCooldownMs: options.minCooldownMs,
+      });
 
-      if (gate && !gate.allowed) {
+      if (!gate.allowed) {
         if (gate.code === "COOLDOWN") {
           summary.skipped.push({ file: taskFile, reason: "cooldown", retryAfterMs: gate.retryAfterMs });
           log(`[grepos watch] cooldown ${path.basename(summary.workspaceDir)}/.mailbox/${taskFile}: ${gate.reason}`);
@@ -489,13 +483,11 @@ export async function processWorkspaceTasks(workspaceDir, options = {}, runtime 
       );
 
       if (outcome.ok) {
-        if (!preCheck.preApproved) {
-          recordProgressDispatch(summary.workspaceDir, {
-            taskFile,
-            snapshot: gate?.snapshot,
-            nowMs: options.nowMs ?? Date.now(),
-          });
-        }
+        recordProgressDispatch(summary.workspaceDir, {
+          taskFile,
+          snapshot: gate.snapshot,
+          nowMs: options.nowMs ?? Date.now(),
+        });
         const refreshed = loadMailboxState(workspaceDir);
         refreshed.dispatchedTasks[taskFile] = {
           sha256: digest,
@@ -540,7 +532,122 @@ export async function processWorkspaceTasks(workspaceDir, options = {}, runtime 
 }
 
 /**
- * Single-pass scan across all workspaces under `rootDir`.
+ * Layer C — Sidecar one-shot backfill for already-finished top-level `.reply.md`
+ * files (mtime >= 15s old) that lack `Gmail: SENT` and have not been reminded yet.
+ * Persists `gmailRemindedReplies[replyFile] = sha256` BEFORE dispatching so each
+ * SHA-256 is triggered strictly once.
+ */
+export async function processWorkspaceReplyBackfill(workspaceDir, options = {}, runtime = null) {
+  const absWs = path.resolve(workspaceDir);
+  const summary = { workspaceDir: absWs, backfilled: [], skipped: [] };
+  const config = readMailboxConfig(absWs);
+  if (config.gmailFallback === false) return summary;
+
+  const badge = readWorkspaceBadge(absWs, config.badge || options.badge);
+  const minAgeMs = Number.isFinite(options.replyBackfillMinAgeMs)
+    ? Math.max(0, options.replyBackfillMinAgeMs)
+    : DEFAULT_REPLY_BACKFILL_MIN_AGE_MS;
+
+  const unemailed = findUnemailedReplies(absWs, {
+    badge,
+    minAgeMs,
+    nowMs: options.nowMs,
+  });
+  if (unemailed.length === 0) return summary;
+
+  const log = typeof options.logger === "function" ? options.logger : () => {};
+  const resolvedConv =
+    typeof options.resolveConversationFn === "function"
+      ? await options.resolveConversationFn(absWs)
+      : await resolveConversationId(absWs, { geminiDir: options.geminiDir, badge });
+  const conversationId = resolvedConv?.conversationId || "";
+
+  for (const item of unemailed) {
+    const dedupeKey = `backfill::${absWs}::${item.file}::${item.sha256}`;
+    if (runtime?.inFlight?.has(dedupeKey)) {
+      summary.skipped.push({ file: item.file, reason: "in-flight" });
+      continue;
+    }
+
+    const prompt = buildGmailReminderInstruction({ replyFile: item.file, subject: item.subject });
+
+    // Custom injection path for deterministic unit tests
+    if (typeof options.dispatchBackfillFn === "function") {
+      if (runtime?.inFlight) runtime.inFlight.add(dedupeKey);
+      try {
+        claimGmailReminderOnce(absWs, item.file, item.sha256);
+        const res = await options.dispatchBackfillFn({
+          workspaceDir: absWs,
+          replyFile: item.file,
+          subject: item.subject,
+          prompt,
+          conversationId,
+          badge,
+        });
+        summary.backfilled.push({
+          workspace: path.basename(absWs),
+          file: item.file,
+          subject: item.subject,
+          conversationId,
+          method: res?.method || "mock-backfill",
+        });
+      } finally {
+        if (runtime?.inFlight) runtime.inFlight.delete(dedupeKey);
+      }
+      continue;
+    }
+
+    const agentApi = options.agentApi !== undefined ? options.agentApi : detectAgentApi(options);
+    if (!agentApi || !conversationId) {
+      summary.skipped.push({ file: item.file, reason: !conversationId ? "no-conversation" : "no-agentapi" });
+      continue;
+    }
+
+    if (runtime?.inFlight) runtime.inFlight.add(dedupeKey);
+    try {
+      // Strictly record one-shot SHA-256 lock BEFORE dispatching
+      claimGmailReminderOnce(absWs, item.file, item.sha256);
+      const execFn = typeof options.execFileFn === "function" ? options.execFileFn : execFileAsync;
+      const asUserArgs = [
+        ...agentApi.prefixArgs,
+        "send-message",
+        "--as-user",
+        ...(config.model ? [`--model=${config.model}`] : []),
+        conversationId,
+        prompt,
+      ];
+      let res = await execFn(agentApi.bin, asUserArgs, { cwd: absWs, timeout: 15000 });
+      let method = "agentapi-as-user";
+      if (!res.ok) {
+        const plainArgs = [...agentApi.prefixArgs, "send-message", conversationId, prompt];
+        res = await execFn(agentApi.bin, plainArgs, { cwd: absWs, timeout: 15000 });
+        method = "agentapi";
+      }
+
+      if (res.ok) {
+        summary.backfilled.push({
+          workspace: path.basename(absWs),
+          file: item.file,
+          subject: item.subject,
+          conversationId,
+          method,
+        });
+        log(
+          `[grepos watch] gmail-backfill ${path.basename(absWs)}/.mailbox/${item.file} via ${method} (conv=${conversationId})`,
+        );
+      } else {
+        log(`[grepos watch] gmail-backfill failed ${path.basename(absWs)}/.mailbox/${item.file}: ${res.stderr}`);
+      }
+    } finally {
+      if (runtime?.inFlight) runtime.inFlight.delete(dedupeKey);
+    }
+  }
+
+  return summary;
+}
+
+/**
+ * Single-pass scan across all workspaces under `rootDir` (tasks + unemailed reply backfill).
  */
 export async function scanAndDispatchOnce(rootDir, options = {}, runtime = null) {
   const absRoot = path.resolve(rootDir);
@@ -551,6 +658,12 @@ export async function scanAndDispatchOnce(rootDir, options = {}, runtime = null)
   const results = [];
   for (const ws of workspaces) {
     const res = await processWorkspaceTasks(ws, options, runtime);
+    if (options.enableReplyBackfill !== false) {
+      const bf = await processWorkspaceReplyBackfill(ws, options, runtime);
+      res.backfilled = bf.backfilled;
+    } else {
+      res.backfilled = [];
+    }
     results.push(res);
   }
   return { rootDir: absRoot, results };

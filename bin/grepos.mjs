@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
  * grepos CLI — Zero-dependency asynchronous .mailbox/ workflow, Antigravity hooks,
- * Sidecar auto-wakeup daemon, ProgressGate circuit breaker, stdio MCP server,
- * proxy-aware Gmail fallback, and Sourcetree bookmark sync toolkit.
+ * Sidecar auto-wakeup daemon, ProgressGate circuit breaker, native agy OAuth Gmail
+ * reply gatekeeper, and Sourcetree bookmark sync toolkit.
  */
 
 import fs from "node:fs";
@@ -15,8 +15,6 @@ import { discoverWatchWorkspaces, scanAndDispatchOnce, startMailboxWatcher } fro
 import { installSidecar } from "../src/sidecar.mjs";
 import { syncSourcetreeBookmarks } from "../src/sourcetree.mjs";
 import { getCircuitStatus, resetCircuit } from "../src/progress-gate.mjs";
-import { installMcpConfigs, startMcpStdioServer } from "../src/mcp-server.mjs";
-import { loadGmailConfig, sendGmailReply, setupGmailConfig } from "../src/gmail-notify.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -24,15 +22,15 @@ const __dirname = path.dirname(__filename);
 function readVersion() {
   try {
     const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, "../package.json"), "utf8"));
-    return pkg.version || "0.3.0";
+    return pkg.version || "0.3.1";
   } catch {
-    return "0.3.0";
+    return "0.3.1";
   }
 }
 
 function printHelp() {
   const version = readVersion();
-  process.stdout.write(`grepos v${version} — Zero-server .mailbox/ workflow, Antigravity hooks, Sidecar & MCP CLI
+  process.stdout.write(`grepos v${version} — Zero-server .mailbox/ workflow, Antigravity hooks & Sidecar CLI
 
 Usage:
   grepos init [--badge <BADGE>] [--dir <path>] [--mode vendored|global|linked]
@@ -41,10 +39,6 @@ Usage:
   grepos watch --root <grepos_root> [--once] [--debounce <ms>] [--interval <ms>]
   grepos install-sidecar --root <grepos_root> [--id <sidecar_id>] [--config-dir <path>]
   grepos circuit [--status|--reset] [--dir <path>|--root <grepos_root>] [--json]
-  grepos mcp [--root <grepos_root>]
-  grepos install-mcp --root <grepos_root> [--gemini-dir <path>]
-  grepos gmail-setup [--config <path>]
-  grepos gmail-test [--badge <BADGE>] [--config <path>]
   grepos sourcetree --root <grepos_root> [--bookmarks <path>] [--folder <name>] [--max-depth <n>] [--force]
   grepos hook <session-start|pre-tool-use|post-tool-use|stop> [--badge <BADGE>] [--dir <path>]
 
@@ -52,13 +46,9 @@ Commands:
   init             Idempotently create .mailbox/archive/, .mailbox/ARCHITECT.md, .gitignore, <2KB AGENTS.md, and .agents/hooks.json.
   install-hooks    Install or update .agents/hooks.json (and missing .mailbox/ARCHITECT.md) without modifying AGENTS.md.
   status           Summarize pending .task.md and .reply.md files for one workspace or all repos under --root.
-  watch            Watch <root>/*/.mailbox/*.task.md and wake matching Antigravity sessions under ProgressGate enforcement.
+  watch            Watch <root>/*/.mailbox/*.task.md under ProgressGate and backfill unemailed top-level replies.
   install-sidecar  Install and enable the official Antigravity Sidecar (\`grepos-mailbox\`) with config.json backup.
   circuit          Inspect (\`--status\`) or reset (\`--reset\`) ProgressGate circuit breaker state for a workspace or root.
-  mcp              Start the zero-dependency stdio MCP server scoped strictly to \`--root\`.
-  install-mcp      Discover ~/.gemini/ MCP configs, back up originals, and merge \`mcpServers.grepos\`.
-  gmail-setup      Create ~/.gemini/config/grepos-gmail.json template (\`enabled: false\`) if missing.
-  gmail-test       Send a smoke-test \`[GREPOS-REPLY]\` email via configured proxy-aware SMTPS or \`sendCommand\`.
   sourcetree       Scan Git repos under --root (depth <= 3) and merge them into Sourcetree bookmarks.xml with backup.
   hook             Execute an Antigravity lifecycle hook handler (reads JSON payload from stdin).
 
@@ -73,8 +63,6 @@ Options:
   --interval <MS>     Periodic sweep interval in ms for \`grepos watch\` (default: 5000; 0 disables).
   --id <ID>           Sidecar ID for \`install-sidecar\` (default: grepos-mailbox).
   --config-dir <PATH> Override Antigravity config directory (default: ~/.gemini/config).
-  --gemini-dir <PATH> Override ~/.gemini root directory for \`install-mcp\`.
-  --config <PATH>     Override grepos-gmail.json path for \`gmail-setup\` / \`gmail-test\`.
   --status            Show ProgressGate circuit status (default for \`grepos circuit\`).
   --reset             Reset ProgressGate circuit breaker to CLOSED.
   --bookmarks <PATH>  Override Sourcetree bookmarks.xml path.
@@ -104,8 +92,6 @@ function parseOptions(argv) {
     interval: undefined,
     id: "",
     configDir: "",
-    geminiDir: "",
-    config: "",
     bookmarks: "",
     folder: "",
     maxDepth: undefined,
@@ -138,14 +124,6 @@ function parseOptions(argv) {
       opts.configDir = argv[++i];
     } else if (arg.startsWith("--config-dir=")) {
       opts.configDir = arg.slice("--config-dir=".length);
-    } else if (arg === "--gemini-dir" && i + 1 < argv.length) {
-      opts.geminiDir = argv[++i];
-    } else if (arg.startsWith("--gemini-dir=")) {
-      opts.geminiDir = arg.slice("--gemini-dir=".length);
-    } else if (arg === "--config" && i + 1 < argv.length) {
-      opts.config = argv[++i];
-    } else if (arg.startsWith("--config=")) {
-      opts.config = arg.slice("--config=".length);
     } else if (arg === "--bookmarks" && i + 1 < argv.length) {
       opts.bookmarks = argv[++i];
     } else if (arg.startsWith("--bookmarks=")) {
@@ -331,80 +309,6 @@ async function main() {
     return;
   }
 
-  if (command === "mcp") {
-    const rootDir = opts.root || opts.dir || opts.positionals[0] || process.cwd();
-    startMcpStdioServer(rootDir);
-    return;
-  }
-
-  if (command === "install-mcp") {
-    const rootDir = opts.root || opts.dir || opts.positionals[0] || process.cwd();
-    const res = installMcpConfigs({
-      root: rootDir,
-      geminiDir: opts.geminiDir || undefined,
-      greposBinPath: __filename,
-    });
-    const lines = [
-      `Installed grepos MCP server (root: ${res.rootDir})`,
-      `  command: ${res.serverEntry.command} ${res.serverEntry.args.join(" ")}`,
-    ];
-    if (res.updated.length === 0) {
-      lines.push(`  updated: none (no MCP config directories found under ${res.geminiDir})`);
-    } else {
-      for (const item of res.updated) {
-        lines.push(
-          `  [${item.action}] ${item.path}${item.backupPath ? ` (backup: ${item.backupPath})` : ""}`,
-        );
-      }
-    }
-    process.stdout.write(`${lines.join("\n")}\n`);
-    return;
-  }
-
-  if (command === "gmail-setup") {
-    const res = setupGmailConfig({
-      configPath: opts.config || undefined,
-      force: opts.force,
-    });
-    process.stdout.write(
-      [
-        `Gmail notification config (${res.action}): ${res.configPath}`,
-        "  Status: fill `user` + Gmail App Password (or `appPasswordFile` / `GREPOS_GMAIL_APP_PASSWORD`) and set `enabled: true`.",
-      ].join("\n") + "\n",
-    );
-    return;
-  }
-
-  if (command === "gmail-test") {
-    const cfg = loadGmailConfig({ configPath: opts.config || undefined });
-    const badge = opts.badge || "GREPOS";
-    const smokeBody = [
-      "# Reply 000: Gmail Smoke Test",
-      "",
-      "Status: DONE",
-      `- Badge: ${badge}`,
-      `- Timestamp: ${new Date().toISOString()}`,
-      "- Sent by `grepos gmail-test` via proxy-aware SMTPS.",
-    ].join("\n");
-    const res = await sendGmailReply(
-      {
-        badge,
-        replyFile: "000_gmail_smoke_test.reply.md",
-        content: smokeBody,
-      },
-      { config: cfg },
-    );
-    process.stdout.write(
-      [
-        `Sent Gmail smoke test (${res.transport})`,
-        `  to:      ${res.to}`,
-        `  subject: ${res.subject}`,
-        res.proxy ? `  proxy:   ${res.proxy}` : "  proxy:   direct",
-      ].join("\n") + "\n",
-    );
-    return;
-  }
-
   if (command === "watch") {
     const rootDir = opts.root || opts.dir || opts.positionals[0] || process.cwd();
     if (opts.once) {
@@ -412,8 +316,9 @@ async function main() {
         logger: (msg) => process.stdout.write(`${msg}\n`),
       });
       const dispatchedCount = scan.results.reduce((acc, r) => acc + r.dispatched.length, 0);
+      const backfilledCount = scan.results.reduce((acc, r) => acc + (r.backfilled?.length || 0), 0);
       process.stdout.write(
-        `Scanned ${scan.results.length} workspace(s) under ${scan.rootDir}; dispatched ${dispatchedCount} task(s).\n`,
+        `Scanned ${scan.results.length} workspace(s) under ${scan.rootDir}; dispatched ${dispatchedCount} task(s), backfilled ${backfilledCount} reply email(s).\n`,
       );
       return;
     }

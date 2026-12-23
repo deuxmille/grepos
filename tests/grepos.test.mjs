@@ -25,7 +25,7 @@ import {
 import { processHookEvent } from "../src/hooks-runner.mjs";
 import { buildAgentsTemplate, buildArchitectTemplate, ensureArchitectDoc, initWorkspace, installHooks } from "../src/templates.mjs";
 import { formatStatusTable, scanStatus } from "../src/status.mjs";
-import { dispatchTaskWakeup, scanAndDispatchOnce, startMailboxWatcher } from "../src/watcher.mjs";
+import { dispatchTaskWakeup, processWorkspaceReplyBackfill, scanAndDispatchOnce, startMailboxWatcher } from "../src/watcher.mjs";
 import { installSidecar } from "../src/sidecar.mjs";
 import { discoverGitRepos, mergeBookmarksXml, syncSourcetreeBookmarks } from "../src/sourcetree.mjs";
 import {
@@ -34,20 +34,6 @@ import {
   recordProgressDispatch,
   resetCircuit,
 } from "../src/progress-gate.mjs";
-import {
-  executeMcpTool,
-  formatMcpResponse,
-  installMcpConfigs,
-} from "../src/mcp-server.mjs";
-import {
-  buildReplyEmailPayload,
-  parseWindowsProxyRegistry,
-  resolveProxyUrl,
-  sendGmailReply,
-  sendSmtpTlsMail,
-  setupGmailConfig,
-} from "../src/gmail-notify.mjs";
-import net from "node:net";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -384,20 +370,33 @@ test("processHookEvent and live generated .agents/hooks.json conform to Antigrav
     assert.equal(preAllowRun.status, 0, preAllowRun.stderr);
     assert.deepEqual(JSON.parse(preAllowRun.stdout.trim()), { decision: "allow" });
 
-    // Live Stop hook -> archives task & returns valid Stop protojson {"decision":""}
+    // Live Stop hook -> archives task & emits one-shot Gmail gatekeeper continuation on run 1, then {"decision":""} on run 2
     fs.writeFileSync(path.join(mb, "002_active.reply.md"), "Status: DONE\n", "utf8");
     const stopCmd = hooksConfig.grepos.Stop[0].command;
-    const stopRun = spawnSync(stopCmd, {
+    const stopRun1 = spawnSync(stopCmd, {
       shell: true,
       cwd: path.join(dir, ".agents"),
       input: JSON.stringify({ hookEventName: "Stop", cwd: dir, terminationReason: "NO_TOOL_CALL" }),
       encoding: "utf8",
       env,
     });
-    assert.equal(stopRun.status, 0, stopRun.stderr);
-    assert.deepEqual(JSON.parse(stopRun.stdout.trim()), { decision: "" });
+    assert.equal(stopRun1.status, 0, stopRun1.stderr);
+    const stopOut1 = JSON.parse(stopRun1.stdout.trim());
+    assert.equal(stopOut1.decision, "continue");
+    assert.match(stopOut1.reason, /\[GREPOS-REPLY\] \[QUANT-ENGINE\] 002_active\.reply\.md \| Status=DONE/);
     assert.equal(fs.existsSync(path.join(mb, "002_active.task.md")), false);
     assert.equal(fs.existsSync(path.join(arch, "002_active.task.md")), true);
+
+    // Second Stop on identical SHA-256 MUST return {"decision":""} (one-shot anti-loop guarantee)
+    const stopRun2 = spawnSync(stopCmd, {
+      shell: true,
+      cwd: path.join(dir, ".agents"),
+      input: JSON.stringify({ hookEventName: "Stop", cwd: dir, terminationReason: "NO_TOOL_CALL" }),
+      encoding: "utf8",
+      env,
+    });
+    assert.equal(stopRun2.status, 0, stopRun2.stderr);
+    assert.deepEqual(JSON.parse(stopRun2.stdout.trim()), { decision: "" });
   } finally {
     rmDirSafe(dir);
   }
@@ -571,7 +570,7 @@ test("watcher deduplicates tasks by SHA-256, respects wakeupMode, and cascades a
       "send-message",
       "--as-user",
       "conv-acme-1",
-      formatWakeupCommand(taskAuto, replyAuto),
+      formatWakeupCommand(taskAuto, replyAuto, { badge: "ACME" }),
     ]);
     assert.equal(notifications.length, 1);
     assert.match(notifications[0].command, /001_risk\.task\.md/);
@@ -984,109 +983,149 @@ test("ProgressGate blocks BLOCKED/NEEDS_HUMAN replies, retries, maxAutoRounds, n
   }
 });
 
-test("grepos mcp server handles both NDJSON and Content-Length framing, enforces ProgressGate & path scope, and installMcpConfigs merges safely", async () => {
-  const root = makeTempDir("grepos-mcp-root-");
-  const fakeGemini = makeTempDir("grepos-mcp-gemini-");
+test("Stop hook native Gmail gatekeeper enforces one-shot anti-loop lock, respects Gmail: SENT, gmailFallback: false, and termination guards", () => {
+  const dir = makeTempDir("grepos-stop-gmail-");
   try {
-    const ws = path.join(root, "acme-shop");
-    initWorkspace(ws, { badge: "ACME" });
-    fs.writeFileSync(path.join(ws, ".mailbox", "001_done.reply.md"), "# Reply 001\nStatus: DONE\n", "utf8");
-    fs.writeFileSync(path.join(ws, ".mailbox", "archive", "000_secret.reply.md"), "ARCHIVE_ONLY\n", "utf8");
+    initWorkspace(dir, { badge: "ACME" });
+    const mb = path.join(dir, ".mailbox");
+    const cfgPath = path.join(mb, "config.json");
+    const replyPath = path.join(mb, "005_feature.reply.md");
 
-    // Path traversal & invalid filename rejection
-    assert.throws(() => executeMcpTool(root, "grepos_read_replies", { workspace: "../outside" }), /escapes configured root/i);
-    assert.throws(() => executeMcpTool(root, "grepos_dispatch_task", { workspace: "acme-shop", taskFile: "bad_name.md", content: "x" }), /must match NNN_/i);
-    assert.throws(() => executeMcpTool(root, "grepos_archive_reply", { workspace: "acme-shop", replyFile: "archive/000_secret.reply.md" }), /bare filename/i);
+    // 1. Default config has gmailFallback=true; malformed config fails closed on wakeupMode while keeping gmailFallback=true
+    assert.equal(readMailboxConfig(dir).gmailFallback, true);
+    fs.writeFileSync(cfgPath, "{ broken json", "utf8");
+    const brokenCfg = readMailboxConfig(dir);
+    assert.equal(brokenCfg.wakeupMode, "notify");
+    assert.equal(brokenCfg.gmailFallback, true);
+    fs.unlinkSync(cfgPath);
 
-    // Live subprocess test over stdio with BOTH NDJSON and Content-Length framing
-    const req1 = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } }) + "\n";
-    const notif = JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n";
-    const req2 = JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }) + "\n";
-    const req3 = JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "grepos_read_replies", arguments: { workspace: "acme-shop" } } }) + "\n";
-    const req4 = JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "grepos_archive_reply", arguments: { workspace: "acme-shop", replyFile: "001_done.reply.md" } } }) + "\n";
-    const req5Body = JSON.stringify({
-      jsonrpc: "2.0",
-      id: 5,
-      method: "tools/call",
-      params: {
-        name: "grepos_dispatch_task",
-        arguments: { workspace: "acme-shop", taskFile: "002_new_feature.task.md", content: "# Task 002\n" },
-      },
-    });
-    const req5Lsp = formatMcpResponse(JSON.parse(req5Body), "content-length");
-    const req6Lsp = formatMcpResponse({ jsonrpc: "2.0", id: 6, method: "ping" }, "content-length");
-
-    const proc = spawnSync(process.execPath, [path.join(REPO_ROOT, "bin", "grepos.mjs"), "mcp", "--root", root], {
-      input: req1 + notif + req2 + req3 + req4 + req5Lsp + req6Lsp,
-      encoding: "utf8",
-      env: { ...process.env, GREPOS_NO_NOTIFY: "1" },
-    });
-    assert.equal(proc.status, 0, proc.stderr);
-
-    // First 4 responses are NDJSON lines, followed by 2 Content-Length responses
-    const stdout = proc.stdout;
-    const clStart = stdout.indexOf("Content-Length:");
-    assert.ok(clStart > 0, `Expected Content-Length response in stdout: ${stdout}`);
-    const ndjsonLines = stdout.slice(0, clStart).trim().split(/\r?\n/).map((l) => JSON.parse(l));
-    assert.equal(ndjsonLines.length, 4);
-    assert.equal(ndjsonLines[0].result.protocolVersion, "2025-03-26");
-    assert.equal(ndjsonLines[1].result.tools.length, 5);
-    const repliesPayload = JSON.parse(ndjsonLines[2].result.content[0].text);
-    assert.equal(repliesPayload.replies.length, 1);
-    assert.equal(repliesPayload.replies[0].file, "001_done.reply.md");
-    assert.doesNotMatch(ndjsonLines[2].result.content[0].text, /ARCHIVE_ONLY/);
-    const archPayload = JSON.parse(ndjsonLines[3].result.content[0].text);
-    assert.equal(archPayload.archived, true);
-    assert.equal(fs.existsSync(path.join(ws, ".mailbox", "archive", "001_done.reply.md")), true);
-
-    // Parse the 2 Content-Length responses
-    const clSection = stdout.slice(clStart);
-    const clMatches = [...clSection.matchAll(/Content-Length:\s*(\d+)\r\n\r\n/g)];
-    assert.equal(clMatches.length, 2);
-    const resp5 = JSON.parse(clSection.slice(clMatches[0].index + clMatches[0][0].length, clMatches[0].index + clMatches[0][0].length + Number(clMatches[0][1])));
-    assert.equal(resp5.id, 5);
-    assert.equal(JSON.parse(resp5.result.content[0].text).dispatched, true);
-    assert.equal(fs.existsSync(path.join(ws, ".mailbox", "002_new_feature.task.md")), true);
-
-    // Pre-approved MCP task must NOT be double-counted or blocked by cooldown when watcher picks it up immediately
-    const preEpoch = getCircuitStatus(ws).circuit.epochDispatches;
-    assert.equal(preEpoch, 1);
-    const watcherScan = await scanAndDispatchOnce(root, {
-      dispatchFn: async () => ({ ok: true, method: "mock-agentapi", conversationId: "conv-1" }),
-      disableNotifications: true,
-    });
-    assert.equal(watcherScan.results[0].dispatched.length, 1);
-    assert.equal(getCircuitStatus(ws).circuit.epochDispatches, 1, "MCP pre-approved task must not double-count epochDispatches");
-
-    // installMcpConfigs backs up and merges config/mcp_config.json, settings.json, and empty antigravity-ide/mcp_config.json
-    fs.mkdirSync(path.join(fakeGemini, "config"), { recursive: true });
-    fs.mkdirSync(path.join(fakeGemini, "antigravity"), { recursive: true });
-    fs.mkdirSync(path.join(fakeGemini, "antigravity-ide"), { recursive: true });
-    fs.writeFileSync(
-      path.join(fakeGemini, "config", "mcp_config.json"),
-      JSON.stringify({ mcpServers: { existing: { url: "http://127.0.0.1:9999/mcp" } } }, null, 2),
-      "utf8",
+    // 2. Unemailed BLOCKED reply triggers Stop decision="continue" exactly ONCE for its SHA-256
+    fs.writeFileSync(replyPath, "# Reply 005\nStatus: BLOCKED\nNeed decision\n", "utf8");
+    const first = processHookEvent(
+      "Stop",
+      { cwd: dir, terminationReason: "NO_TOOL_CALL" },
+      { badge: "ACME", disableNotifications: true },
     );
-    fs.writeFileSync(path.join(fakeGemini, "settings.json"), JSON.stringify({ ide: { hasSeenNudge: true } }, null, 2), "utf8");
-    fs.writeFileSync(path.join(fakeGemini, "antigravity-ide", "mcp_config.json"), "", "utf8");
+    assert.equal(first.decision, "continue");
+    assert.match(first.reason, /\[GREPOS-REPLY\] \[ACME\] 005_feature\.reply\.md \| Status=BLOCKED/);
+    assert.match(first.reason, /Gmail: SENT/);
 
-    const installed = installMcpConfigs({
-      root,
-      geminiDir: fakeGemini,
-      nodePath: "node",
-      now: new Date(2026, 11, 24, 1, 0, 0),
-    });
-    assert.equal(installed.updated.length, 4);
-    const globalCfg = JSON.parse(fs.readFileSync(path.join(fakeGemini, "config", "mcp_config.json"), "utf8"));
-    assert.ok(globalCfg.mcpServers.existing, "Existing MCP servers must be preserved");
-    assert.deepEqual(globalCfg.mcpServers.grepos.args.slice(1), ["mcp", "--root", root]);
-    const cliSettings = JSON.parse(fs.readFileSync(path.join(fakeGemini, "settings.json"), "utf8"));
-    assert.equal(cliSettings.ide.hasSeenNudge, true);
-    assert.ok(cliSettings.mcpServers.grepos);
-    assert.equal(fs.existsSync(path.join(fakeGemini, "config", "mcp_config.json.bak.20261224T010000")), true);
+    // State immediately persisted BEFORE returning -> second Stop with same SHA-256 unconditionally stops
+    const state = loadMailboxState(dir);
+    assert.ok(state.gmailRemindedReplies["005_feature.reply.md"], "SHA-256 lock must persist immediately");
+    const second = processHookEvent(
+      "Stop",
+      { cwd: dir, terminationReason: "NO_TOOL_CALL" },
+      { badge: "ACME", disableNotifications: true },
+    );
+    assert.deepEqual(second, { decision: "" });
+
+    // 3. Reply already containing `Gmail: SENT` skips immediately (even with new SHA-256)
+    fs.writeFileSync(replyPath, "# Reply 005\nStatus: DONE\nGmail: SENT\n", "utf8");
+    const withMarker = processHookEvent(
+      "Stop",
+      { cwd: dir, terminationReason: "NO_TOOL_CALL" },
+      { badge: "ACME", disableNotifications: true },
+    );
+    assert.deepEqual(withMarker, { decision: "" });
+
+    // 4. Opt-out via `{"gmailFallback": false}` skips immediately
+    fs.writeFileSync(cfgPath, JSON.stringify({ gmailFallback: false }), "utf8");
+    fs.writeFileSync(replyPath, "# Reply 005\nStatus: DONE\nNo marker\n", "utf8");
+    const optedOut = processHookEvent(
+      "Stop",
+      { cwd: dir, terminationReason: "NO_TOOL_CALL" },
+      { badge: "ACME", disableNotifications: true },
+    );
+    assert.deepEqual(optedOut, { decision: "" });
+    fs.unlinkSync(cfgPath);
+
+    // 5. Non-normal termination (USER_CANCELED, ERROR) or continuationActive=true never forces continue
+    fs.writeFileSync(replyPath, "# Reply 005\nStatus: DONE\nFresh edit\n", "utf8");
+    assert.deepEqual(
+      processHookEvent("Stop", { cwd: dir, terminationReason: "USER_CANCELED" }, { badge: "ACME", disableNotifications: true }),
+      { decision: "" },
+    );
+    assert.deepEqual(
+      processHookEvent("Stop", { cwd: dir, terminationReason: "NO_TOOL_CALL", continuationActive: true }, { badge: "ACME", disableNotifications: true }),
+      { decision: "" },
+    );
   } finally {
-    rmDirSafe(root);
-    rmDirSafe(fakeGemini);
+    rmDirSafe(dir);
+  }
+});
+
+test("Sidecar reply backfill waits for mtime >= 15s, uses workspace badge, deduplicates by SHA-256, and updates templates", async () => {
+  // Verify templates reflect native Gmail loop without removed MCP references
+  const agents = buildAgentsTemplate("ACME");
+  assert.ok(Buffer.byteLength(agents, "utf8") < 2048, "AGENTS.md must stay under 2KB");
+  assert.match(agents, /\[GREPOS-REPLY\] \[ACME\]/);
+  assert.match(agents, /Gmail: SENT/);
+
+  const arch = buildArchitectTemplate("ACME");
+  assert.doesNotMatch(arch, /grepos_dispatch_task/);
+  assert.match(arch, /\[GREPOS-REPLY\] \[ACME\]/);
+
+  const tmp = makeTempDir("grepos-backfill-");
+  try {
+    const ws = path.join(tmp, "acme-shop");
+    initWorkspace(ws, { badge: "ACME" });
+    recordConversationId(ws, "conv-acme-bf");
+
+    const mb = path.join(ws, ".mailbox");
+    const replyPath = path.join(mb, "004_done.reply.md");
+    fs.writeFileSync(replyPath, "# Reply 004\nStatus: DONE\nReady\n", "utf8");
+
+    const nowMs = Date.now();
+    const calls = [];
+    const dispatchBackfillFn = async (info) => {
+      calls.push(info);
+      return { ok: true, method: "mock-backfill" };
+    };
+
+    // 1. Fresh reply (< 15s old) must NOT be backfilled yet (avoids racing Stop hook)
+    const freshRes = await processWorkspaceReplyBackfill(ws, {
+      nowMs,
+      replyBackfillMinAgeMs: 15000,
+      dispatchBackfillFn,
+    });
+    assert.equal(freshRes.backfilled.length, 0);
+    assert.equal(calls.length, 0);
+
+    // 2. Reply >= 15s old -> backfilled once with badge ACME from .agents/hooks.json
+    const oldTime = new Date(nowMs - 20000);
+    fs.utimesSync(replyPath, oldTime, oldTime);
+    const agedRes = await processWorkspaceReplyBackfill(ws, {
+      nowMs,
+      replyBackfillMinAgeMs: 15000,
+      dispatchBackfillFn,
+    });
+    assert.equal(agedRes.backfilled.length, 1);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].conversationId, "conv-acme-bf");
+    assert.equal(calls[0].subject, "[GREPOS-REPLY] [ACME] 004_done.reply.md | Status=DONE");
+
+    // 3. Re-running with same SHA-256 is deduplicated (strictly 1 shot)
+    const secondRes = await processWorkspaceReplyBackfill(ws, {
+      nowMs: nowMs + 30000,
+      replyBackfillMinAgeMs: 15000,
+      dispatchBackfillFn,
+    });
+    assert.equal(secondRes.backfilled.length, 0);
+    assert.equal(calls.length, 1);
+
+    // 4. Reply with Gmail: SENT is skipped even when modified and aged
+    fs.writeFileSync(replyPath, "# Reply 004\nStatus: DONE\nGmail: SENT\n", "utf8");
+    fs.utimesSync(replyPath, oldTime, oldTime);
+    const markedRes = await processWorkspaceReplyBackfill(ws, {
+      nowMs,
+      replyBackfillMinAgeMs: 15000,
+      dispatchBackfillFn,
+    });
+    assert.equal(markedRes.backfilled.length, 0);
+    assert.equal(calls.length, 1);
+  } finally {
+    rmDirSafe(tmp);
   }
 });
 
@@ -1139,119 +1178,6 @@ test("dual-end [BADGE] ARCHITECT.md template and title-aware conversationId rank
     fs.writeFileSync(path.join(ws, ".mailbox", "config.json"), JSON.stringify({ sessionName: "Custom Dedicated Runner" }), "utf8");
     const bySession = await findConversationInGeminiStore(ws, { geminiDir: fakeGemini, badge: "ACME", allowHttp: false });
     assert.equal(bySession?.conversationId, "conv-session-match");
-  } finally {
-    rmDirSafe(tmp);
-  }
-});
-
-test("gmail-notify parses Windows proxy registry, caps <=30-line payload, tunnels HTTP CONNECT, supports sendCommand, and deduplicates in handleReplies", async () => {
-  // Registry parsing
-  assert.equal(
-    parseWindowsProxyRegistry("ProxyEnable    REG_DWORD    0x1\r\nProxyServer    REG_SZ    127.0.0.1:8080\r\n"),
-    "http://127.0.0.1:8080",
-  );
-  assert.equal(
-    parseWindowsProxyRegistry("ProxyEnable    REG_DWORD    0x1\r\nProxyServer    REG_SZ    http=127.0.0.1:8081;https=127.0.0.1:8082\r\n"),
-    "http://127.0.0.1:8082",
-  );
-  assert.equal(
-    parseWindowsProxyRegistry("ProxyEnable    REG_DWORD    0x0\r\nProxyServer    REG_SZ    127.0.0.1:8080\r\n"),
-    "",
-  );
-
-  // Proxy precedence: config > env > registry
-  assert.equal(
-    resolveProxyUrl({ proxyUrl: "http://127.0.0.1:9001" }, { env: { HTTPS_PROXY: "http://127.0.0.1:9002" }, readRegistryFn: () => "http://127.0.0.1:9003" }),
-    "http://127.0.0.1:9001",
-  );
-  assert.equal(
-    resolveProxyUrl({}, { env: { HTTPS_PROXY: "http://127.0.0.1:9002" }, readRegistryFn: () => "http://127.0.0.1:9003" }),
-    "http://127.0.0.1:9002",
-  );
-  assert.equal(
-    resolveProxyUrl({}, { env: {}, readRegistryFn: () => "http://127.0.0.1:9003" }),
-    "http://127.0.0.1:9003",
-  );
-
-  // Payload subject & <=30-line cap
-  const longContent = ["Status: BLOCKED", ...Array.from({ length: 45 }, (_, i) => `line ${i + 2}`)].join("\n");
-  const payload = buildReplyEmailPayload({ badge: "ACME", replyFile: "004_test.reply.md", content: longContent });
-  assert.equal(payload.subject, "[GREPOS-REPLY] [ACME] 004_test.reply.md | Status=BLOCKED");
-  assert.equal(payload.body.trimEnd().split("\n").length, 30);
-
-  const tmp = makeTempDir("grepos-gmail-");
-  try {
-    // setupGmailConfig idempotency
-    const cfgPath = path.join(tmp, "grepos-gmail.json");
-    assert.equal(setupGmailConfig({ configPath: cfgPath }).action, "created");
-    assert.equal(JSON.parse(fs.readFileSync(cfgPath, "utf8")).enabled, false);
-    assert.equal(setupGmailConfig({ configPath: cfgPath }).action, "kept");
-
-    // External sendCommand hook
-    const capturePath = path.join(tmp, "captured.json");
-    const sendRes = await sendGmailReply(
-      { badge: "ACME", replyFile: "000_gmail_smoke_test.reply.md", content: "Status: DONE\nhello\n" },
-      {
-        config: {
-          enabled: true,
-          user: "bot@example.com",
-          to: "owner@example.com",
-          sendCommand: [
-            process.execPath,
-            "-e",
-            `const fs=require('fs');const body=fs.readFileSync(0,'utf8');fs.writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({to:process.env.GREPOS_EMAIL_TO,subject:process.env.GREPOS_EMAIL_SUBJECT,body}));`,
-          ],
-        },
-      },
-    );
-    assert.equal(sendRes.ok, true);
-    assert.equal(sendRes.transport, "send-command");
-    const captured = JSON.parse(fs.readFileSync(capturePath, "utf8"));
-    assert.equal(captured.to, "owner@example.com");
-    assert.equal(captured.subject, "[GREPOS-REPLY] [ACME] 000_gmail_smoke_test.reply.md | Status=DONE");
-
-    // Verify HTTP CONNECT wire framing against a local loopback proxy server
-    let receivedConnect = "";
-    const proxyServer = net.createServer((socket) => {
-      socket.once("data", (buf) => {
-        receivedConnect = buf.toString("latin1");
-        socket.end("HTTP/1.1 407 Proxy Auth Required\r\n\r\n");
-      });
-    });
-    await new Promise((resolve) => proxyServer.listen(0, "127.0.0.1", resolve));
-    const { port: proxyPort } = proxyServer.address();
-    try {
-      await assert.rejects(
-        () =>
-          sendSmtpTlsMail({
-            host: "smtp.example.com",
-            port: 465,
-            user: "bot@example.com",
-            appPassword: "dummy-password",
-            to: "owner@example.com",
-            subject: "Test",
-            body: "Hi",
-            proxyUrl: `http://127.0.0.1:${proxyPort}`,
-            timeoutMs: 3000,
-          }),
-        /Proxy CONNECT rejected: HTTP\/1\.1 407/,
-      );
-      assert.match(receivedConnect, /^CONNECT smtp\.example\.com:465 HTTP\/1\.1\r\nHost: smtp\.example\.com:465\r\n\r\n/);
-    } finally {
-      proxyServer.close();
-    }
-
-    // handleReplies deduplicates emailedReplies by SHA-256
-    const ws = path.join(tmp, "ws");
-    initWorkspace(ws, { badge: "ACME" });
-    fs.writeFileSync(path.join(ws, ".mailbox", "005_done.reply.md"), "Status: DONE\nfirst\n", "utf8");
-    const emailed = [];
-    handleReplies(ws, { badge: "ACME", disableNotifications: true, emailFn: (e) => emailed.push(e) });
-    handleReplies(ws, { badge: "ACME", disableNotifications: true, emailFn: (e) => emailed.push(e) });
-    assert.equal(emailed.length, 1, "Same reply SHA-256 must only email once");
-    fs.writeFileSync(path.join(ws, ".mailbox", "005_done.reply.md"), "Status: DONE\nsecond\n", "utf8");
-    handleReplies(ws, { badge: "ACME", disableNotifications: true, emailFn: (e) => emailed.push(e) });
-    assert.equal(emailed.length, 2, "Updated reply SHA-256 must email again");
   } finally {
     rmDirSafe(tmp);
   }
