@@ -447,7 +447,7 @@ export async function processWorkspaceTasks(workspaceDir, options = {}, runtime 
     if (runtime?.inFlight) runtime.inFlight.add(dedupeKey);
     const prompt = formatWakeupCommand(taskPath, replyPath, {
       badge,
-      gmailFallback: config.gmailFallback,
+      gmailFallback: config.gmailFallback === true,
     });
 
     try {
@@ -548,7 +548,7 @@ export async function processWorkspaceReplyBackfill(workspaceDir, options = {}, 
   const absWs = path.resolve(workspaceDir);
   const summary = { workspaceDir: absWs, backfilled: [], skipped: [] };
   const config = readMailboxConfig(absWs);
-  if (config.gmailFallback === false) return summary;
+  if (config.gmailFallback !== true) return summary;
 
   const badge = readWorkspaceBadge(absWs, config.badge || options.badge);
   const minAgeMs = Number.isFinite(options.replyBackfillMinAgeMs)
@@ -918,7 +918,7 @@ export async function processWorkspaceStalledTasks(workspaceDir, options = {}, r
         replyFilePath: replyPath,
         badge,
         nudgeAttempt,
-        gmailFallback: config.gmailFallback !== false,
+        gmailFallback: config.gmailFallback === true,
       });
 
       const outcome = await dispatchTaskWakeup(

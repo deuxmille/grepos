@@ -58,6 +58,15 @@ function rmDirSafe(dirPath) {
   fs.rmSync(dirPath, { recursive: true, force: true });
 }
 
+async function loadNodeSqlite() {
+  try {
+    const mod = await import("node:sqlite");
+    return mod.DatabaseSync || null;
+  } catch {
+    return null;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 1. safety-guard tests
 // ---------------------------------------------------------------------------
@@ -381,9 +390,23 @@ test("processHookEvent and live generated .agents/hooks.json conform to Antigrav
     assert.equal(preAllowRun.status, 0, preAllowRun.stderr);
     assert.deepEqual(JSON.parse(preAllowRun.stdout.trim()), { decision: "allow" });
 
-    // Live Stop hook -> archives task & emits one-shot Gmail gatekeeper continuation on run 1, then {"decision":""} on run 2
+    // Live Stop hook -> default (gmailFallback=false) archives task and returns {"decision":""} cleanly
     fs.writeFileSync(path.join(mb, "002_active.reply.md"), "Status: DONE\n", "utf8");
     const stopCmd = hooksConfig.grepos.Stop[0].command;
+    const stopDefaultRun = spawnSync(stopCmd, {
+      shell: true,
+      cwd: path.join(dir, ".agents"),
+      input: JSON.stringify({ hookEventName: "Stop", cwd: dir, terminationReason: "NO_TOOL_CALL" }),
+      encoding: "utf8",
+      env,
+    });
+    assert.equal(stopDefaultRun.status, 0, stopDefaultRun.stderr);
+    assert.deepEqual(JSON.parse(stopDefaultRun.stdout.trim()), { decision: "" });
+    assert.equal(fs.existsSync(path.join(mb, "002_active.task.md")), false);
+    assert.equal(fs.existsSync(path.join(arch, "002_active.task.md")), true);
+
+    // With opt-in {"gmailFallback": true} -> emits one-shot Gmail gatekeeper continuation on run 1, then {"decision":""} on run 2
+    fs.writeFileSync(path.join(mb, "config.json"), JSON.stringify({ gmailFallback: true }), "utf8");
     const stopRun1 = spawnSync(stopCmd, {
       shell: true,
       cwd: path.join(dir, ".agents"),
@@ -395,8 +418,6 @@ test("processHookEvent and live generated .agents/hooks.json conform to Antigrav
     const stopOut1 = JSON.parse(stopRun1.stdout.trim());
     assert.equal(stopOut1.decision, "continue");
     assert.match(stopOut1.reason, /\[GREPOS-REPLY\] \[QUANT-ENGINE\] 002_active\.reply\.md \| Status=DONE/);
-    assert.equal(fs.existsSync(path.join(mb, "002_active.task.md")), false);
-    assert.equal(fs.existsSync(path.join(arch, "002_active.task.md")), true);
 
     // Second Stop on identical SHA-256 MUST return {"decision":""} (one-shot anti-loop guarantee)
     const stopRun2 = spawnSync(stopCmd, {
@@ -474,44 +495,46 @@ test("hooks-runner records conversationId and resolveConversationId falls back t
       "utf8",
     );
 
-    const { DatabaseSync } = await import("node:sqlite");
-    const db = new DatabaseSync(path.join(appData, "conversation_summaries.db"));
-    db.exec(`
-      CREATE TABLE conversation_summaries (
-        conversation_id text PRIMARY KEY,
-        title text NOT NULL DEFAULT "",
-        workspace_uris text NOT NULL,
-        project_id text NOT NULL DEFAULT "",
-        parent_conversation_id text NOT NULL DEFAULT "",
-        nesting_depth integer NOT NULL DEFAULT 0,
-        last_modified_time datetime NOT NULL,
-        killed numeric NOT NULL DEFAULT 0
+    const DatabaseSync = await loadNodeSqlite();
+    if (DatabaseSync) {
+      const db = new DatabaseSync(path.join(appData, "conversation_summaries.db"));
+      db.exec(`
+        CREATE TABLE conversation_summaries (
+          conversation_id text PRIMARY KEY,
+          title text NOT NULL DEFAULT "",
+          workspace_uris text NOT NULL,
+          project_id text NOT NULL DEFAULT "",
+          parent_conversation_id text NOT NULL DEFAULT "",
+          nesting_depth integer NOT NULL DEFAULT 0,
+          last_modified_time datetime NOT NULL,
+          killed numeric NOT NULL DEFAULT 0
+        );
+      `);
+      const ins = db.prepare(
+        "INSERT INTO conversation_summaries (conversation_id, title, workspace_uris, project_id, parent_conversation_id, nesting_depth, last_modified_time, killed) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
       );
-    `);
-    const ins = db.prepare(
-      "INSERT INTO conversation_summaries (conversation_id, title, workspace_uris, project_id, parent_conversation_id, nesting_depth, last_modified_time, killed) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-    );
-    // Archived newest -> must be excluded
-    ins.run("conv-archived", "Archived", JSON.stringify([wsUri]), "proj-acme", "", 0, "2026-12-23 16:00:00+00:00", 0);
-    // Subagent -> must be excluded
-    ins.run("conv-subagent", "Sub", JSON.stringify([wsUri]), "proj-acme", "conv-pinned", 1, "2026-12-23 15:59:00+00:00", 0);
-    // Unpinned newer
-    ins.run("conv-unpinned", "Unpinned", JSON.stringify([wsUri]), "proj-acme", "", 0, "2026-12-23 15:50:00+00:00", 0);
-    // Pinned slightly older -> must win because pinned=true
-    ins.run("conv-pinned", "Pinned Executor", JSON.stringify([wsUri]), "proj-acme", "", 0, "2026-12-23 15:40:00+00:00", 0);
-    db.close();
+      // Archived newest -> must be excluded
+      ins.run("conv-archived", "Archived", JSON.stringify([wsUri]), "proj-acme", "", 0, "2026-12-23 16:00:00+00:00", 0);
+      // Subagent -> must be excluded
+      ins.run("conv-subagent", "Sub", JSON.stringify([wsUri]), "proj-acme", "conv-pinned", 1, "2026-12-23 15:59:00+00:00", 0);
+      // Unpinned newer
+      ins.run("conv-unpinned", "Unpinned", JSON.stringify([wsUri]), "proj-acme", "", 0, "2026-12-23 15:50:00+00:00", 0);
+      // Pinned slightly older -> must win because pinned=true
+      ins.run("conv-pinned", "Pinned Executor", JSON.stringify([wsUri]), "proj-acme", "", 0, "2026-12-23 15:40:00+00:00", 0);
+      db.close();
 
-    fs.writeFileSync(path.join(annDir, "conv-archived.pbtxt"), 'title:"Archived" archived:true pinned:true', "utf8");
-    fs.writeFileSync(path.join(annDir, "conv-pinned.pbtxt"), 'title:"Pinned Executor" pinned:true', "utf8");
+      fs.writeFileSync(path.join(annDir, "conv-archived.pbtxt"), 'title:"Archived" archived:true pinned:true', "utf8");
+      fs.writeFileSync(path.join(annDir, "conv-pinned.pbtxt"), 'title:"Pinned Executor" pinned:true', "utf8");
 
-    // Fallback resolves pinned unarchived conversation and caches it in .state.json
-    const discovered = await findConversationInGeminiStore(ws, { geminiDir: fakeGemini, allowHttp: false });
-    assert.equal(discovered?.conversationId, "conv-pinned");
-    assert.equal(discovered?.pinned, true);
+      // Fallback resolves pinned unarchived conversation and caches it in .state.json
+      const discovered = await findConversationInGeminiStore(ws, { geminiDir: fakeGemini, allowHttp: false });
+      assert.equal(discovered?.conversationId, "conv-pinned");
+      assert.equal(discovered?.pinned, true);
 
-    const resolved1 = await resolveConversationId(ws, { geminiDir: fakeGemini, allowHttp: false });
-    assert.equal(resolved1?.conversationId, "conv-pinned");
-    assert.equal(loadMailboxState(ws).conversationId, "conv-pinned");
+      const resolved1 = await resolveConversationId(ws, { geminiDir: fakeGemini, allowHttp: false });
+      assert.equal(resolved1?.conversationId, "conv-pinned");
+      assert.equal(loadMailboxState(ws).conversationId, "conv-pinned");
+    }
 
     // Hook event updates conversationId in .state.json while preserving existing keys
     processHookEvent(
@@ -1057,7 +1080,7 @@ test("ProgressGate allows unbounded forward progress with zero count caps while 
   }
 });
 
-test("Stop hook native Gmail gatekeeper enforces one-shot anti-loop lock, respects Gmail: SENT, gmailFallback: false, and termination guards", () => {
+test("Stop hook native Gmail gatekeeper is opt-in (default false), enforces one-shot anti-loop lock when enabled, respects Gmail: SENT, and termination guards", () => {
   const dir = makeTempDir("grepos-stop-gmail-");
   try {
     initWorkspace(dir, { badge: "ACME" });
@@ -1065,16 +1088,26 @@ test("Stop hook native Gmail gatekeeper enforces one-shot anti-loop lock, respec
     const cfgPath = path.join(mb, "config.json");
     const replyPath = path.join(mb, "005_feature.reply.md");
 
-    // 1. Default config has gmailFallback=true; malformed config fails closed on wakeupMode while keeping gmailFallback=true
-    assert.equal(readMailboxConfig(dir).gmailFallback, true);
+    // 1. Default config has gmailFallback=false; malformed config fails closed on wakeupMode while keeping gmailFallback=false
+    assert.equal(readMailboxConfig(dir).gmailFallback, false);
     fs.writeFileSync(cfgPath, "{ broken json", "utf8");
     const brokenCfg = readMailboxConfig(dir);
     assert.equal(brokenCfg.wakeupMode, "notify");
-    assert.equal(brokenCfg.gmailFallback, true);
+    assert.equal(brokenCfg.gmailFallback, false);
     fs.unlinkSync(cfgPath);
 
-    // 2. Unemailed BLOCKED reply triggers Stop decision="continue" exactly ONCE for its SHA-256
+    // 1b. Without explicit opt-in, Stop hook does NOT prompt for Gmail
     fs.writeFileSync(replyPath, "# Reply 005\nStatus: BLOCKED\nNeed decision\n", "utf8");
+    const defaultStop = processHookEvent(
+      "Stop",
+      { cwd: dir, terminationReason: "NO_TOOL_CALL" },
+      { badge: "ACME", disableNotifications: true },
+    );
+    assert.deepEqual(defaultStop, { decision: "" });
+
+    // 2. Opt-in via {"gmailFallback": true}: unemailed BLOCKED reply triggers Stop decision="continue" ONCE per SHA-256
+    fs.writeFileSync(cfgPath, JSON.stringify({ gmailFallback: true }), "utf8");
+    assert.equal(readMailboxConfig(dir).gmailFallback, true);
     const first = processHookEvent(
       "Stop",
       { cwd: dir, terminationReason: "NO_TOOL_CALL" },
@@ -1103,7 +1136,7 @@ test("Stop hook native Gmail gatekeeper enforces one-shot anti-loop lock, respec
     );
     assert.deepEqual(withMarker, { decision: "" });
 
-    // 4. Opt-out via `{"gmailFallback": false}` skips immediately
+    // 4. Explicit opt-out via `{"gmailFallback": false}` skips immediately
     fs.writeFileSync(cfgPath, JSON.stringify({ gmailFallback: false }), "utf8");
     fs.writeFileSync(replyPath, "# Reply 005\nStatus: DONE\nNo marker\n", "utf8");
     const optedOut = processHookEvent(
@@ -1112,9 +1145,9 @@ test("Stop hook native Gmail gatekeeper enforces one-shot anti-loop lock, respec
       { badge: "ACME", disableNotifications: true },
     );
     assert.deepEqual(optedOut, { decision: "" });
-    fs.unlinkSync(cfgPath);
 
-    // 5. Non-normal termination (USER_CANCELED, ERROR) or continuationActive=true never forces continue
+    // 5. Non-normal termination (USER_CANCELED, ERROR) or continuationActive=true never forces continue even when opted in
+    fs.writeFileSync(cfgPath, JSON.stringify({ gmailFallback: true }), "utf8");
     fs.writeFileSync(replyPath, "# Reply 005\nStatus: DONE\nFresh edit\n", "utf8");
     assert.deepEqual(
       processHookEvent("Stop", { cwd: dir, terminationReason: "USER_CANCELED" }, { badge: "ACME", disableNotifications: true }),
@@ -1129,12 +1162,12 @@ test("Stop hook native Gmail gatekeeper enforces one-shot anti-loop lock, respec
   }
 });
 
-test("Sidecar reply backfill waits for mtime >= 15s, uses workspace badge, deduplicates by SHA-256, and updates templates", async () => {
-  // Verify templates reflect native Gmail loop without removed MCP references
+test("Sidecar reply backfill is opt-in (default false), waits for mtime >= 15s when enabled, uses workspace badge, deduplicates by SHA-256, and keeps default templates Gmail-free", async () => {
+  // Default AGENTS.md stays < 2KB and zero-Gmail-friction out of the box
   const agents = buildAgentsTemplate("ACME");
   assert.ok(Buffer.byteLength(agents, "utf8") < 2048, "AGENTS.md must stay under 2KB");
-  assert.match(agents, /\[GREPOS-REPLY\] \[ACME\]/);
-  assert.match(agents, /Gmail: SENT/);
+  assert.doesNotMatch(agents, /\[GREPOS-REPLY\]/);
+  assert.doesNotMatch(agents, /Gmail: SENT/);
 
   const arch = buildArchitectTemplate("ACME");
   assert.doesNotMatch(arch, /grepos_dispatch_task/);
@@ -1147,17 +1180,34 @@ test("Sidecar reply backfill waits for mtime >= 15s, uses workspace badge, dedup
     recordConversationId(ws, "conv-acme-bf");
 
     const mb = path.join(ws, ".mailbox");
+    const cfgPath = path.join(mb, "config.json");
     const replyPath = path.join(mb, "004_done.reply.md");
     fs.writeFileSync(replyPath, "# Reply 004\nStatus: DONE\nReady\n", "utf8");
 
     const nowMs = Date.now();
+    const oldTime = new Date(nowMs - 20000);
+    fs.utimesSync(replyPath, oldTime, oldTime);
     const calls = [];
     const dispatchBackfillFn = async (info) => {
       calls.push(info);
       return { ok: true, method: "mock-backfill" };
     };
 
+    // 0. Without opt-in (default gmailFallback=false) -> aged reply is NOT backfilled
+    const defaultOffRes = await processWorkspaceReplyBackfill(ws, {
+      nowMs,
+      replyBackfillMinAgeMs: 15000,
+      dispatchBackfillFn,
+    });
+    assert.equal(defaultOffRes.backfilled.length, 0);
+    assert.equal(calls.length, 0);
+
+    // Enable opt-in {"gmailFallback": true}
+    fs.writeFileSync(cfgPath, JSON.stringify({ gmailFallback: true }), "utf8");
+
     // 1. Fresh reply (< 15s old) must NOT be backfilled yet (avoids racing Stop hook)
+    const freshTime = new Date(nowMs - 1000);
+    fs.utimesSync(replyPath, freshTime, freshTime);
     const freshRes = await processWorkspaceReplyBackfill(ws, {
       nowMs,
       replyBackfillMinAgeMs: 15000,
@@ -1167,7 +1217,6 @@ test("Sidecar reply backfill waits for mtime >= 15s, uses workspace badge, dedup
     assert.equal(calls.length, 0);
 
     // 2. Reply >= 15s old -> backfilled once with badge ACME from .agents/hooks.json
-    const oldTime = new Date(nowMs - 20000);
     fs.utimesSync(replyPath, oldTime, oldTime);
     const agedRes = await processWorkspaceReplyBackfill(ws, {
       nowMs,
@@ -1208,6 +1257,9 @@ test("dual-end [BADGE] ARCHITECT.md template and title-aware conversationId rank
   assert.match(archText, /\[ACME 总脑\] 读 \.mailbox\/ARCHITECT\.md 就位/);
   assert.match(archText, /\/rename \[ACME\] Executor/);
 
+  const DatabaseSync = await loadNodeSqlite();
+  if (!DatabaseSync) return;
+
   const tmp = makeTempDir("grepos-title-");
   try {
     const ws = path.join(tmp, "acme-shop");
@@ -1220,7 +1272,6 @@ test("dual-end [BADGE] ARCHITECT.md template and title-aware conversationId rank
 
     const { pathToFileURL } = await import("node:url");
     const wsUri = pathToFileURL(ws).href;
-    const { DatabaseSync } = await import("node:sqlite");
     const db = new DatabaseSync(path.join(appData, "conversation_summaries.db"));
     db.exec(`
       CREATE TABLE conversation_summaries (
@@ -1270,11 +1321,17 @@ test("Stop hook anti-bare-stop guard enforces bounded 2-reminder cap, releases s
     const sha = sha256File(taskPath);
     const stateKey = `${taskFile}:${sha}`;
 
-    // 1. formatWakeupCommand, SessionStart, and AGENTS.md all carry the no-bare-stop rule
-    const wakeCmd = formatWakeupCommand(taskPath, replyPath, { badge: "ACME" });
-    assert.match(wakeCmd, /禁裸停铁律/);
-    assert.match(wakeCmd, /零回执停机/);
-    assert.match(formatWakeupCommand(taskPath, replyPath, { badge: "ACME", gmailFallback: false }), /禁裸停铁律/);
+    // 1. formatWakeupCommand defaults to zero-Gmail-friction + no-bare-stop rule; opt-in adds [GREPOS-REPLY]
+    const wakeDefault = formatWakeupCommand(taskPath, replyPath, { badge: "ACME" });
+    assert.match(wakeDefault, /禁裸停铁律/);
+    assert.match(wakeDefault, /零回执停机/);
+    assert.doesNotMatch(wakeDefault, /\[GREPOS-REPLY\]/);
+    assert.doesNotMatch(wakeDefault, /Gmail: SENT/);
+
+    const wakeOptIn = formatWakeupCommand(taskPath, replyPath, { badge: "ACME", gmailFallback: true });
+    assert.match(wakeOptIn, /禁裸停铁律/);
+    assert.match(wakeOptIn, /\[GREPOS-REPLY\] \[ACME\] 007_multi_step\.reply\.md \| Status=<DONE\|BLOCKED>/);
+    assert.match(wakeOptIn, /Gmail: SENT/);
 
     const startRes = processHookEvent("SessionStart", { cwd: dir }, { badge: "ACME" });
     assert.match(startRes.injectSteps[0].systemMessage.systemMessage, /禁裸停铁律/);
@@ -1349,36 +1406,38 @@ test("Stop hook anti-bare-stop guard enforces bounded 2-reminder cap, releases s
 test("Sidecar stalled-task fallback skips RUNNING sessions, nudges on forward progress, and fires one-time TASK_STALLED Toast on NO_PROGRESS or Stop exhaustion", async () => {
   const tmp = makeTempDir("grepos-stalled-");
   try {
-    // 1. Verify readConversationRunStatus against temporary SQLite DB
-    const fakeGemini = path.join(tmp, "gemini");
-    const appData = path.join(fakeGemini, "antigravity");
-    fs.mkdirSync(appData, { recursive: true });
-    const { DatabaseSync } = await import("node:sqlite");
-    const db = new DatabaseSync(path.join(appData, "conversation_summaries.db"));
-    db.exec(`
-      CREATE TABLE conversation_summaries (
-        conversation_id text PRIMARY KEY,
-        status text NOT NULL DEFAULT "",
-        not_fully_idle integer NOT NULL DEFAULT 0,
-        last_modified_time text NOT NULL DEFAULT ""
+    // 1. Verify readConversationRunStatus against temporary SQLite DB (Node 22+ built-in node:sqlite)
+    const DatabaseSync = await loadNodeSqlite();
+    if (DatabaseSync) {
+      const fakeGemini = path.join(tmp, "gemini");
+      const appData = path.join(fakeGemini, "antigravity");
+      fs.mkdirSync(appData, { recursive: true });
+      const db = new DatabaseSync(path.join(appData, "conversation_summaries.db"));
+      db.exec(`
+        CREATE TABLE conversation_summaries (
+          conversation_id text PRIMARY KEY,
+          status text NOT NULL DEFAULT "",
+          not_fully_idle integer NOT NULL DEFAULT 0,
+          last_modified_time text NOT NULL DEFAULT ""
+        );
+      `);
+      db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?)").run(
+        "conv-running",
+        "CASCADE_RUN_STATUS_RUNNING",
+        0,
+        "2026-12-24 01:00:00+00:00",
       );
-    `);
-    db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?)").run(
-      "conv-running",
-      "CASCADE_RUN_STATUS_RUNNING",
-      0,
-      "2026-12-24 01:00:00+00:00",
-    );
-    db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?)").run(
-      "conv-idle",
-      "CASCADE_RUN_STATUS_IDLE",
-      0,
-      "2026-12-24 01:00:00+00:00",
-    );
-    db.close();
+      db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?)").run(
+        "conv-idle",
+        "CASCADE_RUN_STATUS_IDLE",
+        0,
+        "2026-12-24 01:00:00+00:00",
+      );
+      db.close();
 
-    assert.equal((await readConversationRunStatus("conv-running", { geminiDir: fakeGemini })).status, "CASCADE_RUN_STATUS_RUNNING");
-    assert.equal((await readConversationRunStatus("conv-idle", { geminiDir: fakeGemini })).status, "CASCADE_RUN_STATUS_IDLE");
+      assert.equal((await readConversationRunStatus("conv-running", { geminiDir: fakeGemini })).status, "CASCADE_RUN_STATUS_RUNNING");
+      assert.equal((await readConversationRunStatus("conv-idle", { geminiDir: fakeGemini })).status, "CASCADE_RUN_STATUS_IDLE");
+    }
 
     // 2. Set up workspace and dispatch a task at t=1000 with snapshot A
     const ws = path.join(tmp, "acme-shop");

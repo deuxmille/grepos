@@ -1,9 +1,17 @@
 {
   "name": "grepos",
-  "version": "0.3.3",
-  "description": "Zero-dependency asynchronous .mailbox/ workflow CLI, native Antigravity hooks, Sidecar auto-wakeup, ProgressGate circuit breaker, and native OAuth Gmail auto-reply.",
+  "version": "0.4.0",
+  "description": "Zero-dependency asynchronous .mailbox/ workflow CLI, native Antigravity hooks, Sidecar auto-wakeup, ProgressGate circuit breaker, and optional native OAuth Gmail pager.",
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/deuxmille/grepos.git"
+  },
+  "homepage": "https://github.com/deuxmille/grepos#readme",
+  "bugs": {
+    "url": "https://github.com/deuxmille/grepos/issues"
+  },
   "engines": {
     "node": ">=20.0.0"
   },

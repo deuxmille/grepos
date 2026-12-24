@@ -87,20 +87,23 @@ C:\grepos\
 - **Gemini Desktop** (with Connected Folders pointed at your multi-repo root, e.g. `C:\grepos`)
 - **Antigravity IDE** or **`agy` CLI**
 
-### Step 1: Initialize Your Workspaces / 初始化工作区
+### Step 1: Clone & Initialize Your Workspaces / 克隆并初始化工作区
 
-Run directly with Node (no install needed) or link globally (`npm link` / `npx`):
+Clone `deuxmille/grepos` (zero `npm install` needed — pure Node.js 20+ standard library):
 
 ```powershell
+# Clone grepos (or link globally with `npm link`)
+git clone https://github.com/deuxmille/grepos.git C:\grepos\grepos
+
 # Initialize a new workspace (creates .mailbox/archive/, updates .gitignore,
 # writes <2KB AGENTS.md if absent, and installs .agents/hooks.json)
-node path\to\grepos\bin\grepos.mjs init --badge ACME --dir C:\grepos\acme-shop
+node C:\grepos\grepos\bin\grepos.mjs init --badge ACME --dir C:\grepos\acme-shop
 
 # Add hooks to an existing repository without touching its AGENTS.md
-node path\to\grepos\bin\grepos.mjs install-hooks --badge QUANT --dir C:\grepos\quant-engine
+node C:\grepos\grepos\bin\grepos.mjs install-hooks --badge QUANT --dir C:\grepos\quant-engine
 
 # Inspect all workspaces under your connected root at once
-node path\to\grepos\bin\grepos.mjs status --root C:\grepos
+node C:\grepos\grepos\bin\grepos.mjs status --root C:\grepos
 ```
 
 ### Step 2: Dual-End `[BADGE]` Session Naming / 双端统一 `[BADGE]` 会话命名
@@ -122,29 +125,37 @@ Use matching `[<BADGE>]` labels on both sides so `grepos` Sidecar can match the 
 ```powershell
 # Install and enable the official Antigravity Sidecar (`grepos-mailbox`)
 # Automatically backs up ~/.gemini/config/config.json before merging
-node path\to\grepos\bin\grepos.mjs install-sidecar --root C:\grepos
+node C:\grepos\grepos\bin\grepos.mjs install-sidecar --root C:\grepos
 
 # Optional: sync all Git repositories under your root (depth <= 3) into Sourcetree bookmarks.xml
-node path\to\grepos\bin\grepos.mjs sourcetree --root C:\grepos
+node C:\grepos\grepos\bin\grepos.mjs sourcetree --root C:\grepos
 ```
 
-### Step 4: Run the Full-Auto Loop (with `ProgressGate` & Native OAuth Gmail Auto-Reply) / 跑通全自动闭环
+### Step 4: Two Recommended Operating Modes / 两种推荐协作模式
+
+| Mode / 场景 | Stack / 工具链 | Why / 定位 |
+| :--- | :--- | :--- |
+| **At Your Desk** (桌面并行主力) | **Gemini Desktop (Connected Folders)** + **Antigravity Sidecar (`grepos watch`)** + Windows Toast & Clipboard | Zero-friction multi-repo orchestration: Gemini dispatches `.mailbox/NNN_*.task.md`, Sidecar wakes the pinned executor, `PostToolUse`/`Stop` auto-archives tasks, pops Toast, and copies `看信：[BADGE]...` to clipboard. |
+| **Away From Your Desk** (移动/远程) | Official **`agy remote`** *(primary)* + optional opt-in **`{"gmailFallback": true}`** *(one-way pager)* | Use official **`agy remote`** directly for full repository visibility, live terminal output, and interactive approvals (never blind cloud dispatching). Optionally enable `{"gmailFallback": true}` in `.mailbox/config.json` as a lightweight one-way `[GREPOS-REPLY]` completion/blocked email pager. |
+
+### Step 5: Run the Full-Auto Loop (Zero-Bare-Stop & Optional Gmail Pager) / 跑通全自动闭环
 
 1. **Align Architect (Gemini Desktop)**: Open a Gemini Desktop conversation mounted on your workspace and send `[ACME 总脑] 读 .mailbox/ARCHITECT.md 就位`.
 2. **Dispatch (Gemini Desktop)**: Ask Gemini to write `C:\grepos\acme-shop\.mailbox\001_cart_fix.task.md`.
 3. **Auto-Wakeup (Antigravity Sidecar)**: `grepos watch` detects the new `.task.md` (SHA-256 deduplicated in `.mailbox/.state.json`), enforces `ProgressGate`, resolves the workspace's conversation (`config.sessionName` → `[<BADGE>]` title → `pinned`), and wakes it via `agentapi send-message --as-user` (with `agy` CLI fallback). In `.mailbox/config.json`, `wakeupMode` defaults to `"auto"`; set `"notify"`, `"confirm"`, or `"manual"` for Toast + clipboard confirmation (**Fail-Closed**: any unrecognized `wakeupMode` or malformed `.mailbox/config.json` falls back to `"notify"`).
-4. **Zero-Bare-Stop & Native `agy` OAuth Gmail Auto-Reply (Layered Guarantees)**:
-   - **No-Bare-Stop Defense (3-Layer)**:
+4. **Zero-Bare-Stop Defense & Opt-In Gmail Pager**:
+   - **No-Bare-Stop Defense (3-Layer, Always On)**:
      - *Upfront*: `formatWakeupCommand`, `SessionStart`, and `AGENTS.md` explicitly forbid stopping mid-task to report progress or ask the user to reply "continue" without writing `.reply.md`.
      - *`Stop` Hook Bounded Guard*: If a top-level `.task.md` still lacks its matching `.reply.md`, `Stop` injects a forced continuation reminder and persists `stopReplyReminders["<taskFile>:<sha256>"]` (default cap: `2` reminders). Once exhausted, it safely releases `{"decision": ""}` with `exhausted: true` for Sidecar escalation.
      - *Sidecar Stalled-Task Fallback*: For dispatched tasks whose conversation is no longer running (`CASCADE_RUN_STATUS_IDLE` past grace or `exhausted: true`), Sidecar safely nudges continuation when `ProgressGate` confirms forward progress, or fires a one-time `[<BADGE>] TASK_STALLED (no reply)` Toast alert on no-progress / circuit-open / exhausted reminders.
-   - **Native OAuth Gmail Auto-Reply (3-Layer)**:
-     - *Layer B (Upfront)*: Wakeup prompt & `AGENTS.md` instruct `agy` to self-email the `<= 30`-line receipt with subject `[GREPOS-REPLY] [ACME] 001_cart_fix.reply.md | Status=<DONE|BLOCKED>` and include `Gmail: SENT`.
-     - *Layer A (`Stop` One-Shot Gatekeeper)*: Completed receipts lacking `Gmail: SENT` get at most **1** reminder per SHA-256 (`state.gmailRemindedReplies[replyFile] = sha256`).
-     - *Layer C (Sidecar Backfill)*: Pre-existing top-level `.reply.md` (`mtime >= 15s` old) lacking `Gmail: SENT` is backfilled once via `agentapi send-message --as-user`.
-     - Opt out of Gmail reminders per workspace with `{"gmailFallback": false}` in `.mailbox/config.json` (default `true`).
+   - **Optional Native OAuth Gmail Pager (Opt-In, Default `false`)**:
+     - Off by default (`gmailFallback: false`) so open-source workspaces work out of the box with zero Gmail setup or prompts.
+     - Opt in per workspace by adding `{"gmailFallback": true}` to `.mailbox/config.json` (requires Antigravity's built-in OAuth Gmail plugin):
+       - *Upfront Wakeup*: Appends self-email instruction (`[GREPOS-REPLY] [ACME] <replyFile> | Status=<DONE|BLOCKED>` + `Gmail: SENT`).
+       - *`Stop` One-Shot Gatekeeper*: Completed receipts lacking `Gmail: SENT` get at most **1** reminder per SHA-256 (`state.gmailRemindedReplies[replyFile] = sha256`).
+       - *Sidecar Backfill*: Pre-existing top-level `.reply.md` (`mtime >= 15s` old) lacking `Gmail: SENT` is backfilled once via `agentapi send-message --as-user`.
 5. **Notify Automatically (`PostToolUse` / `Stop` hook)**: Archives matching `.task.md`, pops Windows Toast + alert sound, and copies `看信：[ACME] 已完成回单 001_cart_fix.reply.md，请审阅并归档。` to the clipboard.
-6. **Review & Archive (Gemini Desktop)**: Paste `Ctrl+V` (or review the `[GREPOS-REPLY]` email in Gemini App) and move `.reply.md` into `.mailbox/archive/`. Next `SessionStart` prunes any leftover duplicates automatically.
+6. **Review & Archive (Gemini Desktop)**: Paste `Ctrl+V` (or inspect via `agy remote` / optional `[GREPOS-REPLY]` email) and move `.reply.md` into `.mailbox/archive/`. Next `SessionStart` prunes any leftover duplicates automatically.
 
 ---
 
@@ -170,11 +181,11 @@ Inspect or reset anytime with `grepos circuit --status --root C:\grepos` or `gre
 | `grepos init [--badge <BADGE>] [--dir <path>] [--mode vendored\|global\|linked]` | Idempotently creates `.mailbox/archive/`, `.mailbox/ARCHITECT.md`, adds `.mailbox/` to `.gitignore`, creates a `< 2 KB` `AGENTS.md` (if absent), and installs `.agents/hooks.json`. |
 | `grepos install-hooks [--badge <BADGE>] [--dir <path>] [--mode vendored\|global\|linked] [--architect]` | Installs or updates only the `"grepos"` entry in `.agents/hooks.json` (and creates missing `.mailbox/ARCHITECT.md`) while preserving unrelated hooks and existing `AGENTS.md`. |
 | `grepos status [--root <dir>] [--dir <path>] [--json]` | Summarizes pending `.task.md` and `.reply.md` files for one workspace or all direct child workspaces under `--root`. Never scans `.mailbox/archive/`. |
-| `grepos watch --root <dir> [--once] [--debounce <ms>] [--interval <ms>]` | Watches `<root>/*/.mailbox/*.task.md` under `ProgressGate` + SHA-256 dedup, wakes matching Antigravity conversations, and performs one-shot backfill for unemailed replies (`mtime >= 15s`). |
+| `grepos watch --root <dir> [--once] [--debounce <ms>] [--interval <ms>]` | Watches `<root>/*/.mailbox/*.task.md` under `ProgressGate` + SHA-256 dedup, wakes matching Antigravity conversations, runs stalled-task recovery, and performs opt-in Gmail backfill (`gmailFallback: true`, `mtime >= 15s`). |
 | `grepos install-sidecar --root <dir> [--id <id>] [--config-dir <path>]` | Generates `~/.gemini/config/sidecars/grepos-mailbox/sidecar.json` and backs up + merges `enabled: true` into `~/.gemini/config/config.json`. |
 | `grepos circuit [--status\|--reset] [--dir <path>\|--root <dir>] [--json]` | Inspects or resets `ProgressGate` circuit breaker state across one workspace or an entire root. |
 | `grepos sourcetree --root <dir> [--bookmarks <path>] [--folder <name>] [--max-depth <n>] [--force]` | Discovers Git repos (depth `<= 3`) and idempotently merges a `grepos` `BookmarkFolderNode` into Sourcetree's `bookmarks.xml` after creating a timestamped `.bak`. Refuses to write while `SourceTree.exe` is running unless `--force` is passed. |
-| `grepos hook <session-start\|pre-tool-use\|post-tool-use\|stop> [--badge <BADGE>]` | Executes a single Antigravity hook lifecycle event, records `conversationId`, enforces one-shot native Gmail `Stop` gatekeeper, and emits strict protojson on `stdout`. |
+| `grepos hook <session-start\|pre-tool-use\|post-tool-use\|stop> [--badge <BADGE>]` | Executes a single Antigravity hook lifecycle event, records `conversationId`, enforces bounded anti-bare-stop + opt-in native Gmail `Stop` gatekeeper, and emits strict protojson on `stdout`. |
 
 ### Hook Modes (`--mode`)
 - `vendored` *(default)*: Copies the zero-dependency ESM runtime modules into `.agents/grepos/` and writes a portable, zero-absolute-path `.agents/hooks.json` that works on Windows `cmd /c` and Unix `sh -c` without global installation.
@@ -190,7 +201,7 @@ Inspect or reset anytime with `grepos circuit --status --root C:\grepos` or `gre
 | `SessionStart` | Runs `pruneArchived()` and injects a compact reminder only when pending `.task.md` / `.reply.md` items exist | `{}` or `{ "injectSteps": [{ "systemMessage": { "systemMessage": "..." } }] }` |
 | `PreToolUse` | Validates shell commands (`run_command`, `*run_checks*`, `*apply_edits*` `verify`) via `safety-guard.mjs` | `{ "decision": "allow" }` or `{ "decision": "deny", "reason": "..." }` (exit `0`) |
 | `PostToolUse` | Runs `handleReplies()` (SHA-256 dedup + task auto-archive + async Toast/clipboard) | `{}` |
-| `Stop` | Sweeps replies via `handleReplies()`, enforces bounded anti-bare-stop guard (max 2 reminders per `<taskFile>:<sha256>`), and runs one-shot native Gmail gatekeeper | `{ "decision": "" }` or `{ "decision": "continue", "reason": "..." }` |
+| `Stop` | Sweeps replies via `handleReplies()`, enforces bounded anti-bare-stop guard (max 2 reminders per `<taskFile>:<sha256>`), and runs opt-in one-shot Gmail gatekeeper (`gmailFallback: true`) | `{ "decision": "" }` or `{ "decision": "continue", "reason": "..." }` |
 
 ### What `safety-guard.mjs` Blocks vs. Allows
 - **Hard-blocked (`decision: "deny"`)**:

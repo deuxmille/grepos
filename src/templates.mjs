@@ -48,8 +48,7 @@ export function buildAgentsTemplate(badge) {
 ## 3. Asynchronous Mailbox Protocol (\`.mailbox/\`)
 - Read **only** the assigned \`.mailbox/NNN_<slug>.task.md\`. **Never** scan \`.mailbox/archive/\`.
 - **No Bare Stop**: Never stop mid-task after reporting progress or asking the user to reply "continue" without writing \`.reply.md\`; finish end-to-end with \`Status: DONE\`, or write \`Status: BLOCKED\` immediately on genuine human gates (login/QR/CAPTCHA/KYC/payment/approval).
-- Write a concise \`<= 30\`-line \`.mailbox/NNN_<slug>.reply.md\` containing \`Status: DONE | BLOCKED\`, \`Gmail: SENT\`, changed files, verified test results, and open questions.
-- Send the \`<= 30\`-line reply body as a plain-text self-email via your built-in Gmail tool with exact subject \`[GREPOS-REPLY] [${label}] <replyFile> | Status=<DONE|BLOCKED>\`.
+- Write a concise \`<= 30\`-line \`.mailbox/NNN_<slug>.reply.md\` containing \`Status: DONE | BLOCKED\`, changed files, verified test results, and open questions.
 - Move the consumed \`.task.md\` into \`.mailbox/archive/\`.
 `;
 }
@@ -75,8 +74,8 @@ export function buildArchitectTemplate(badge = "") {
 ## 2. 四条协作铁律
 1. **极速响应与禁 Canvas**：全程禁用 Canvas 侧边栏，所有方案、分析与口令一律在对话中用紧凑 Markdown 直出；纯方案探讨若无需查证具体源码，**零工具调用直接快回**。
 2. **严格写盘门控**：探讨与诊断阶段严格只输出分析判断，未经用户明确发出「派单 / 发单」指令，**绝不擅自修改业务源码**，也不要在主对话里替执行 Agent 逐行手改大文件。
-3. **派单规范**：用户拍板派单时，向顶层 \`.mailbox/\` 写入递增编号的 \`NNN_<slug>.task.md\`（写清背景目标、涉及文件、红线约束与可执行验收命令，硬限回执 \`<= 30\` 行且禁贴长日志/Diff）。Sidecar 将自动唤醒对应常驻会话；执行完成后，执行官会自动通过内置 OAuth Gmail 自发 \`[GREPOS-REPLY] [${label}] <replyFile> | Status=<DONE|BLOCKED>\` 并在回执中标记 \`Gmail: SENT\`。
-4. **看信闭环**：当用户发送「看信」或 Gmail 收到 \`[GREPOS-REPLY] [${label}]\` 通知时，读取顶层 \`.mailbox/*.reply.md\` 并按需抽检关键改动，确认通过后将该 \`.reply.md\` 移入 \`.mailbox/archive/\`（保持信箱顶层 \`0\` 残留），用不超过 10 行汇报验收结论。
+3. **派单规范**：用户拍板派单时，向顶层 \`.mailbox/\` 写入递增编号的 \`NNN_<slug>.task.md\`（写清背景目标、涉及文件、红线约束与可执行验收命令，硬限回执 \`<= 30\` 行且禁贴长日志/Diff）。Sidecar 将自动唤醒对应常驻会话；若工作区 \`.mailbox/config.json\` 显式开启 \`"gmailFallback": true\`，执行官还会通过内置 OAuth Gmail 自发 \`[GREPOS-REPLY] [${label}] <replyFile> | Status=<DONE|BLOCKED>\` 并在回执中标记 \`Gmail: SENT\`。
+4. **看信闭环**：当用户发送「看信」（或收到可选的 \`[GREPOS-REPLY] [${label}]\` 邮件通知）时，读取顶层 \`.mailbox/*.reply.md\` 并按需抽检关键改动，确认通过后将该 \`.reply.md\` 移入 \`.mailbox/archive/\`（保持信箱顶层 \`0\` 残留），用不超过 10 行汇报验收结论。
 `;
 }
 

@@ -196,7 +196,7 @@ export function processHookEvent(eventArg, payload = {}, options = {}) {
               badge: effectiveBadge,
               attempt: updated.count,
               maxAttempts: maxStopReminders,
-              gmailFallback: cfg.gmailFallback !== false,
+              gmailFallback: cfg.gmailFallback === true,
             }),
           );
         } else {
@@ -220,8 +220,8 @@ export function processHookEvent(eventArg, payload = {}, options = {}) {
       return { decision: "" };
     }
 
-    // 2. Native Gmail one-shot gatekeeper (for completed replies lacking `Gmail: SENT`)
-    if (payload?.continuationActive === true || cfg.gmailFallback === false) {
+    // 2. Opt-in native Gmail one-shot gatekeeper (only when `.mailbox/config.json` sets `"gmailFallback": true`)
+    if (payload?.continuationActive === true || cfg.gmailFallback !== true) {
       return { decision: "" };
     }
 

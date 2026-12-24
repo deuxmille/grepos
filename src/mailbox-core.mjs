@@ -143,9 +143,9 @@ export function readWorkspaceBadge(workspaceDir, explicitBadge = "") {
 export function formatWakeupCommand(taskFilePath, replyFilePath, options = {}) {
   const taskPath = path.resolve(String(taskFilePath || ""));
   const replyPath = path.resolve(String(replyFilePath || ""));
-  const gmailFallback = options.gmailFallback !== false;
+  const gmailFallback = options.gmailFallback === true;
   if (!gmailFallback) {
-    return `请严格阅读并执行 ${taskPath}，完成后写入 <=30 行 ${replyPath} 并归档任务单。${NO_BARE_STOP_RULE}`;
+    return `请严格阅读并执行 ${taskPath}，完成后写入 <=30 行 ${replyPath}（含 Status: DONE|BLOCKED）并归档任务单。${NO_BARE_STOP_RULE}`;
   }
   const inferredWs = path.dirname(path.dirname(taskPath));
   const badge = sanitizeBadge(options.badge || readWorkspaceBadge(inferredWs), inferredWs);
@@ -173,14 +173,15 @@ export function buildNoBareStopInstruction({
   badge,
   attempt = 1,
   maxAttempts = DEFAULT_MAX_STOP_REPLY_REMINDERS,
-  gmailFallback = true,
+  gmailFallback = false,
 }) {
   const cleanTask = path.basename(String(taskFile || "").trim());
   const cleanReply = path.basename(String(replyFile || "").trim());
   const cleanBadge = sanitizeBadge(badge);
-  const gmailPart = gmailFallback
-    ? `、附带 Gmail: SENT 并用内置 Gmail 工具发送纯文本自发邮件（标题严格为 [GREPOS-REPLY] [${cleanBadge}] ${cleanReply} | Status=<DONE|BLOCKED>）`
-    : "";
+  const gmailPart =
+    gmailFallback === true
+      ? `、附带 Gmail: SENT 并用内置 Gmail 工具发送纯文本自发邮件（标题严格为 [GREPOS-REPLY] [${cleanBadge}] ${cleanReply} | Status=<DONE|BLOCKED>）`
+      : "";
   return (
     `[grepos no-bare-stop ${attempt}/${maxAttempts}] 检测到顶层未完结任务单 .mailbox/${cleanTask} 尚未产出对应回执 .mailbox/${cleanReply}。` +
     `严禁在聊天框汇报进度或输出“回复继续”后零回执裸停！` +
@@ -194,15 +195,16 @@ export function buildStallNudgePrompt({
   replyFilePath,
   badge,
   nudgeAttempt = 1,
-  gmailFallback = true,
+  gmailFallback = false,
 }) {
   const taskPath = path.resolve(String(taskFilePath || ""));
   const replyPath = path.resolve(String(replyFilePath || ""));
   const replyName = path.basename(replyPath);
   const cleanBadge = sanitizeBadge(badge);
-  const gmailPart = gmailFallback
-    ? `（含 Status: DONE|BLOCKED 与 Gmail: SENT）并用内置 Gmail 工具以纯文本发给自己邮箱，标题严格为 [GREPOS-REPLY] [${cleanBadge}] ${replyName} | Status=<DONE|BLOCKED>`
-    : "（含 Status: DONE|BLOCKED）";
+  const gmailPart =
+    gmailFallback === true
+      ? `（含 Status: DONE|BLOCKED 与 Gmail: SENT）并用内置 Gmail 工具以纯文本发给自己邮箱，标题严格为 [GREPOS-REPLY] [${cleanBadge}] ${replyName} | Status=<DONE|BLOCKED>`
+      : "（含 Status: DONE|BLOCKED）";
   return (
     `[grepos stall-recovery #${nudgeAttempt}] 检测到已投递任务 ${taskPath} 对应会话已停滞且尚未生成回执 ${replyPath}。` +
     `请基于当前仓库进度立即继续完成剩余步骤，落盘 <=30 行 ${replyPath}${gmailPart}并归档任务单；` +
@@ -452,14 +454,14 @@ function parseNonNegativeInt(val, fallback) {
 
 /**
  * Read optional `.mailbox/config.json` for a workspace.
- * - Missing file -> defaults `{ wakeupMode: "auto", gmailFallback: true, minCooldownMs: 3000, maxStopReplyReminders: 2, stallIdleGraceMs: 60000, stallTimeoutMs: 180000 }`.
- * - Existing file that fails JSON parsing or is not a plain object -> Fail-Closed `{ wakeupMode: "notify", gmailFallback: true }`.
+ * - Missing file -> defaults `{ wakeupMode: "auto", gmailFallback: false, minCooldownMs: 3000, maxStopReplyReminders: 2, stallIdleGraceMs: 60000, stallTimeoutMs: 180000 }`.
+ * - Existing file that fails JSON parsing or is not a plain object -> Fail-Closed `{ wakeupMode: "notify", gmailFallback: false }`.
  */
 export function readMailboxConfig(workspaceDir) {
   const { configFile } = getMailboxPaths(workspaceDir);
   const defaults = {
     wakeupMode: "auto",
-    gmailFallback: true,
+    gmailFallback: false,
     badge: "",
     conversationId: "",
     sessionName: "",
@@ -472,7 +474,7 @@ export function readMailboxConfig(workspaceDir) {
   const failClosed = {
     ...defaults,
     wakeupMode: "notify",
-    gmailFallback: true,
+    gmailFallback: false,
   };
   if (!fs.existsSync(configFile)) return defaults;
   try {
@@ -480,7 +482,7 @@ export function readMailboxConfig(workspaceDir) {
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return failClosed;
     return {
       wakeupMode: normalizeWakeupMode(parsed.wakeupMode),
-      gmailFallback: parsed.gmailFallback === false ? false : true,
+      gmailFallback: parsed.gmailFallback === true,
       badge: typeof parsed.badge === "string" ? parsed.badge.trim() : "",
       conversationId: typeof parsed.conversationId === "string" ? parsed.conversationId.trim() : "",
       sessionName: typeof parsed.sessionName === "string" ? parsed.sessionName.trim() : "",
@@ -1096,14 +1098,14 @@ export function handleReplies(workspaceDir, options = {}) {
 
 /**
  * Find top-level `.mailbox/*.reply.md` files (never scanning `archive/`) that:
- * - belong to a workspace with `config.gmailFallback !== false`,
+ * - belong to a workspace with opt-in `config.gmailFallback === true`,
  * - are at least `minAgeMs` old,
  * - do NOT already contain `Gmail: SENT`, and
  * - have not already been reminded for their current SHA-256 in `.state.json`.
  */
 export function findUnemailedReplies(workspaceDir, options = {}) {
   const cfg = readMailboxConfig(workspaceDir);
-  if (cfg.gmailFallback === false) return [];
+  if (cfg.gmailFallback !== true) return [];
 
   const { mailboxDir, stateFile } = getMailboxPaths(workspaceDir);
   const { exists, replies } = listMailboxItems(workspaceDir);
