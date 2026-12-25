@@ -1,17 +1,28 @@
-# grepos
+<div align="center">
+  <h1>grepos</h1>
+  <p><strong>Zero-server <code>.mailbox/</code> workflow CLI, native Antigravity hooks, Sidecar auto-wakeup, and <code>ProgressGate</code> circuit breaker for multi-repo Gemini Desktop + Antigravity orchestration.</strong></p>
+  <p>
+    <strong>English</strong> &nbsp;|&nbsp; <a href="README.zh-CN.md"><strong>简体中文</strong></a>
+  </p>
+  <p>
+    <a href="https://github.com/deuxmille/grepos/actions/workflows/ci.yml"><img src="https://github.com/deuxmille/grepos/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-248a3d.svg" alt="MIT License" /></a>
+    <img src="https://img.shields.io/badge/Node.js-20%2B-339933.svg" alt="Node.js 20+" />
+    <img src="https://img.shields.io/badge/Dependencies-0-0071e3.svg" alt="Zero Dependencies" />
+    <a href="https://afdian.com/a/deuxmille"><img src="https://img.shields.io/badge/Afdian_%E7%88%B1%E5%8F%91%E7%94%B5-deuxmille-946ce6.svg" alt="Afdian" /></a>
+  </p>
+</div>
 
-> **Zero-server `.mailbox/` workflow & native Antigravity hooks kit for orchestrating multiple repositories with Gemini Desktop (Connected Folders) + Antigravity IDE / `agy` CLI.**
->
-> **零服务端 `.mailbox/` 异步文件信箱协议 + Antigravity 原生钩子套件：用 Gemini 桌面端（总脑）+ Antigravity IDE / `agy`（单仓执行官）低成本、合规、高确定性地并行推进多仓库研发。**
+---
 
 - **Zero production dependencies** — pure Node.js 20+ ESM standard library (`node:fs`, `node:crypto`, `node:child_process`, `node:test`).
-- **Native Antigravity `.agents/hooks.json`** — `SessionStart` auto-prune & task check, `PreToolUse` command safety guard, `PostToolUse` + `Stop` SHA-256 deduplicated reply notifications.
+- **Native Antigravity `.agents/hooks.json`** — `SessionStart` auto-prune & task check, `PreToolUse` command safety guard, `PostToolUse` + `Stop` bounded anti-bare-stop guard & SHA-256 deduplicated notifications.
 - **Zero-polling human-in-the-loop** — async Windows Toast + alert sound + clipboard auto-copy (`看信：[BADGE] 已完成回单 <file>，请审阅并归档。`).
 - **100% official & ToS-compliant** — built exclusively on documented interfaces; no cookie scraping, no unofficial reverse proxies.
 
 ---
 
-## Architecture / 核心架构
+## Architecture
 
 **1 Gemini Conversation = 1 Mounted Multi-Repo Root = 1 Top-Level `.mailbox/` per Workspace**
 
@@ -24,7 +35,7 @@ flowchart LR
     HookPre["PreToolUse Hook<br/>safety-guard.mjs"]
     Reply[".mailbox/001_feature.reply.md<br/>(<= 30 lines)"]
     HookDone["PostToolUse / Stop Hook<br/>mailbox-core.mjs (SHA-256 dedup)"]
-    Notify["Windows Toast + Alert Sound<br/>+ Clipboard: 看信：[BADGE]..."]
+    Notify["Windows Toast + Alert Sound<br/>+ Clipboard: Review trigger"]
     Archive[".mailbox/archive/<br/>Auto-archived & pruned"]
 
     Brain -- "1. Dispatch scoped task" --> Task
@@ -60,9 +71,9 @@ C:\grepos\
 
 ---
 
-## Why `grepos`? / 为什么选择 `grepos`？
+## Why `grepos`?
 
-### 1. Why NOT Multi-Worktree Agent Swarms Burning Quota? / 为什么不用多 Worktree 蜂群烧额度？
+### 1. Why NOT Multi-Worktree Agent Swarms Burning Quota?
 
 | Dimension | Multi-Worktree Agent Swarms | `grepos` `.mailbox/` Workflow |
 | :--- | :--- | :--- |
@@ -71,7 +82,7 @@ C:\grepos\
 | **Operational Overhead** | Requires orchestrator daemons, message brokers, or worktree cleanup scripts | **Zero server**: plain Markdown files in `.mailbox/`, readable in any editor |
 | **Auditability** | Ephemeral chat states scattered across transient workers | **Deterministic trail**: every task and `<= 30`-line reply is archived cleanly |
 
-### 2. ToS Compliance vs. Cookie-Scraping / Reverse Proxies / 合规性对比
+### 2. ToS Compliance vs. Cookie-Scraping / Reverse Proxies
 
 | Approach | Official Subscription Value (e.g. \$20 Google AI Pro) | Account Risk | Maintenance Burden |
 | :--- | :--- | :--- | :--- |
@@ -80,14 +91,14 @@ C:\grepos\
 
 ---
 
-## 3-Minute Quick Start / 3 分钟上手指南
+## 3-Minute Quick Start
 
-### Prerequisites / 前置条件
+### Prerequisites
 - **Node.js 20+** (`node -v`)
 - **Gemini Desktop** (with Connected Folders pointed at your multi-repo root, e.g. `C:\grepos`)
 - **Antigravity IDE** or **`agy` CLI**
 
-### Step 1: Clone & Initialize Your Workspaces / 克隆并初始化工作区
+### Step 1: Clone & Initialize Your Workspaces
 
 Clone `deuxmille/grepos` (zero `npm install` needed — pure Node.js 20+ standard library):
 
@@ -106,9 +117,9 @@ node C:\grepos\grepos\bin\grepos.mjs install-hooks --badge QUANT --dir C:\grepos
 node C:\grepos\grepos\bin\grepos.mjs status --root C:\grepos
 ```
 
-### Step 2: Dual-End `[BADGE]` Session Naming / 双端统一 `[BADGE]` 会话命名
+### Step 2: Dual-End `[BADGE]` Session Naming
 
-Use matching `[<BADGE>]` labels on both sides so `grepos` Sidecar can match the right conversation by title deterministically (priority: `config.sessionName` → `[<BADGE>]` title match → `pinned: true` → latest modified):
+Use matching `[<BADGE>]` labels on both sides so `grepos` Sidecar matches the right conversation by title deterministically (priority: `config.sessionName` → `[<BADGE>]` title match → `pinned: true` → latest modified):
 
 - **Gemini Desktop (Architect)** first message:
   ```text
@@ -120,7 +131,7 @@ Use matching `[<BADGE>]` labels on both sides so `grepos` Sidecar can match the 
   /rename [QUANT] Executor
   ```
 
-### Step 3: Enable Auto-Wakeup Sidecar & Sourcetree Sync / 开启自动唤醒 Sidecar 与 Sourcetree 同步
+### Step 3: Enable Auto-Wakeup Sidecar & Sourcetree Sync
 
 ```powershell
 # Install and enable the official Antigravity Sidecar (`grepos-mailbox`)
@@ -131,14 +142,14 @@ node C:\grepos\grepos\bin\grepos.mjs install-sidecar --root C:\grepos
 node C:\grepos\grepos\bin\grepos.mjs sourcetree --root C:\grepos
 ```
 
-### Step 4: Two Recommended Operating Modes / 两种推荐协作模式
+### Step 4: Two Recommended Operating Modes
 
-| Mode / 场景 | Stack / 工具链 | Why / 定位 |
+| Mode | Stack | Positioning |
 | :--- | :--- | :--- |
-| **At Your Desk** (桌面并行主力) | **Gemini Desktop (Connected Folders)** + **Antigravity Sidecar (`grepos watch`)** + Windows Toast & Clipboard | Zero-friction multi-repo orchestration: Gemini dispatches `.mailbox/NNN_*.task.md`, Sidecar wakes the pinned executor, `PostToolUse`/`Stop` auto-archives tasks, pops Toast, and copies `看信：[BADGE]...` to clipboard. |
-| **Away From Your Desk** (移动/远程) | Official **`agy remote`** *(primary)* + optional opt-in **`{"gmailFallback": true}`** *(one-way pager)* | Use official **`agy remote`** directly for full repository visibility, live terminal output, and interactive approvals (never blind cloud dispatching). Optionally enable `{"gmailFallback": true}` in `.mailbox/config.json` as a lightweight one-way `[GREPOS-REPLY]` completion/blocked email pager. |
+| **At Your Desk** | **Gemini Desktop (Connected Folders)** + **Antigravity Sidecar (`grepos watch`)** + Windows Toast & Clipboard | Zero-friction multi-repo orchestration: Gemini dispatches `.mailbox/NNN_*.task.md`, Sidecar wakes the pinned executor, `PostToolUse`/`Stop` auto-archives tasks, pops Toast, and copies the 1-line review trigger to clipboard. |
+| **Away From Your Desk** (Mobile / Remote) | Official **`agy remote`** *(primary)* + optional opt-in **`{"gmailFallback": true}`** *(one-way pager)* | Use official **`agy remote`** directly for full repository visibility, live terminal output, and interactive approvals (never blind cloud dispatching). Optionally enable `{"gmailFallback": true}` in `.mailbox/config.json` as a lightweight one-way `[GREPOS-REPLY]` completion/blocked email pager. |
 
-### Step 5: Run the Full-Auto Loop (Zero-Bare-Stop & Optional Gmail Pager) / 跑通全自动闭环
+### Step 5: Run the Full-Auto Loop (Zero-Bare-Stop & Optional Gmail Pager)
 
 1. **Align Architect (Gemini Desktop)**: Open a Gemini Desktop conversation mounted on your workspace and send `[ACME 总脑] 读 .mailbox/ARCHITECT.md 就位`.
 2. **Dispatch (Gemini Desktop)**: Ask Gemini to write `C:\grepos\acme-shop\.mailbox\001_cart_fix.task.md`.
@@ -159,7 +170,7 @@ node C:\grepos\grepos\bin\grepos.mjs sourcetree --root C:\grepos
 
 ---
 
-## `ProgressGate` Circuit Breaker / 前向进度熔断器
+## `ProgressGate` Circuit Breaker
 
 `grepos watch` enforces pure forward-progress & anti-oscillation semantics (**"if making forward progress, keep going; otherwise terminate"** — zero arbitrary turn or retry count caps) persisted in `.mailbox/.state.json` (`circuit`):
 
@@ -174,7 +185,7 @@ Inspect or reset anytime with `grepos circuit --status --root C:\grepos` or `gre
 
 ---
 
-## CLI Reference / 命令参考
+## CLI Reference
 
 | Command | Description |
 | :--- | :--- |
@@ -194,7 +205,7 @@ Inspect or reset anytime with `grepos circuit --status --root C:\grepos` or `gre
 
 ---
 
-## Antigravity Hooks & Safety Guard / 钩子与安全拦截
+## Antigravity Hooks & Safety Guard
 
 | Lifecycle Event | Handler Action | Protojson Output |
 | :--- | :--- | :--- |
@@ -216,7 +227,7 @@ Inspect or reset anytime with `grepos circuit --status --root C:\grepos` or `gre
 
 ---
 
-## Development & Tests / 开发与测试
+## Development & Tests
 
 ```powershell
 # Run the full zero-dependency unit & integration test suite
@@ -229,3 +240,22 @@ npm test
 ## License
 
 [MIT](./LICENSE)
+
+---
+
+## More Open-Source Projects by `deuxmille`
+
+- **[`fotoshelf-core`](https://github.com/deuxmille/fotoshelf-core)** *(Rust, MIT)* — Pure-Rust, zero-network, copy-only photo & video organizer engine with SHA-256 dedup, 29,078 offline cities, and NTFS/APFS hardlinks.
+- **[`gdrive-research-hub`](https://github.com/deuxmille/gdrive-research-hub)** *(Python, MIT)* — Zero-API-cost personal research hub curating local PKM & multi-source intel into lossless Google Docs + media for Gemini App & NotebookLM.
+
+<!-- AFDIAN_SUPPORT:START:en -->
+---
+
+## Support & Creator (爱发电)
+
+[![Afdian 爱发电](https://img.shields.io/badge/Afdian_%E7%88%B1%E5%8F%91%E7%94%B5-deuxmille-946ce6?style=for-the-badge)](https://afdian.com/a/deuxmille)
+
+If you find this project helpful, you can support ongoing development ("buy me some token") via **Afdian (爱发电 · WeChat Pay / Alipay)**:
+
+- **Afdian Creator Page (爱发电创作者主页)**: [https://afdian.com/a/deuxmille](https://afdian.com/a/deuxmille)
+<!-- AFDIAN_SUPPORT:END:en -->
